@@ -158,7 +158,7 @@ namespace GhProxyClient
                     var wp = ChainWebProxy();
                     if (wp != null) { handler.UseProxy = true; handler.Proxy = wp; }
                 }
-                return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(8) };
+                return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
             });
         }
 
@@ -166,12 +166,13 @@ namespace GhProxyClient
         {
             var fr = new FetchResult();
             var tasks = new List<Task<Tuple<HttpResponseMessage,string>>>();
-            var cts = new CancellationTokenSource();
-            var token = cts.Token;
+            var links = new List<Tuple<Task<Tuple<HttpResponseMessage,string>>, CancellationTokenSource>>();
             foreach (var c in candidates)
             {
                 string url = c.Item1; string hostHeader = c.Item2;
-                tasks.Add(Task.Run(() =>
+                var cts = new CancellationTokenSource();
+                var token = cts.Token;
+                Task<Tuple<HttpResponseMessage,string>> task = Task.Run(() =>
                 {
                     bool direct = hostHeader == host;
                     // one pool per mirror authority, shared across target host names
@@ -206,7 +207,21 @@ namespace GhProxyClient
                         try { rq.Headers.Host = hostHeader; } catch { }
                         try
                         {
-                            var rs = h.SendAsync(rq, HttpCompletionOption.ResponseHeadersRead, token).GetAwaiter().GetResult();
+                            var send = h.SendAsync(rq, HttpCompletionOption.ResponseHeadersRead, token);
+                            // only the response headers race; once headers arrive the body stream stays alive
+                            var first = Task.WhenAny(send, Task.Delay(8000)).GetAwaiter().GetResult();
+                            if (first != send)
+                            {
+                                cts.Cancel();
+                                throw new TimeoutException("mirror response headers timeout");
+                            }
+                            var rs = send.GetAwaiter().GetResult();
+                            if (method == "GET" && attempt == 0 && (int)rs.StatusCode >= 400 && (int)rs.StatusCode != 404)
+                            {
+                                try { rs.Dispose(); } catch { }
+                                if (token.WaitHandle.WaitOne(250)) throw new OperationCanceledException(token);
+                                continue;
+                            }
                             return Tuple.Create(rs, hostHeader);
                         }
                         catch
@@ -216,7 +231,9 @@ namespace GhProxyClient
                             if (token.WaitHandle.WaitOne(250)) throw new OperationCanceledException(token);
                         }
                     }
-                }));
+                });
+                tasks.Add(task);
+                links.Add(Tuple.Create(task, cts));
             }
             var pending = new List<Task<Tuple<HttpResponseMessage,string>>>(tasks);
             while (pending.Count > 0 && fr.Resp == null)
@@ -241,12 +258,20 @@ namespace GhProxyClient
                     {
                         if (fr.FallbackResp != null) { try { fr.FallbackResp.Dispose(); } catch { } fr.FallbackResp = null; }
                         fr.Resp = r.Item1; fr.Mirror = r.Item2;
-                        cts.Cancel();
+                        // cancel only the losing mirrors; cancelling the winner aborts its response body
+                        foreach (var l in links) if (l.Item1 != finished) { try { l.Item2.Cancel(); } catch { } }
                     }
-                    else if (r.Item1 != null && fr.FallbackResp == null && method != "GET" && method != "HEAD")
+                    else if (r.Item1 != null && fr.FallbackResp == null &&
+                             ((method != "GET" && method != "HEAD") || r.Item1.Headers.Contains("x-github-request-id")))
                     {
-                        // keep first real 4xx (e.g. GitHub 422) in case no mirror succeeds
+                        // keep a real GitHub 4xx (not a mirror's own error page) in case no mirror succeeds
                         fr.FallbackResp = r.Item1; fr.FallbackMirror = r.Item2;
+                        if ((method == "GET" || method == "HEAD") && (int)r.Item1.StatusCode == 404 && r.Item1.Headers.Contains("x-github-request-id"))
+                        {
+                            // confirmed GitHub 404: no other mirror will return content, stop waiting
+                            foreach (var l in links) if (l.Item1 != finished) { try { l.Item2.Cancel(); } catch { } }
+                            break;
+                        }
                     }
                     else
                     {
@@ -577,7 +602,36 @@ namespace GhProxyClient
                     }
                     if (changed) { try { Settings.Save(); } catch { } }
                 }
-                if (resp == null) throw new Exception("all mirrors failed: " + host + path);
+                if (resp == null)
+                {
+                    // last resort: mirrors are all down, go direct/chain instead of showing 502
+                    byte[] rawResp;
+                    if (TryRawFetch(method, host, path, query, headers, body, out rawResp))
+                    {
+                        string firstLine = Encoding.ASCII.GetString(rawResp, 0, Math.Min(rawResp.Length, 24));
+                        if ((method == "GET" || method == "HEAD") && path != "/404" &&
+                            (firstLine.StartsWith("HTTP/1.1 404") || firstLine.StartsWith("HTTP/1.0 404")))
+                        {
+                            var redirRaw = "HTTP/1.1 302 Found\r\nLocation: https://github.com/404\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            var rbRaw = Encoding.ASCII.GetBytes(redirRaw);
+                            ssl.Write(rbRaw, 0, rbRaw.Length); ssl.Flush();
+                            if (_log != null) _log.Write("302 " + method + " " + host + path + "  (404 -> /404 direct fallback)");
+                            return;
+                        }
+                        ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
+                        return;
+                    }
+                    throw new Exception("all mirrors failed: " + host + path);
+                }
+                if ((int)resp.StatusCode == 404 && path != "/404")
+                {
+                    try { resp.Dispose(); } catch { }
+                    var redir = "HTTP/1.1 302 Found\r\nLocation: https://github.com/404\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    var rb = Encoding.ASCII.GetBytes(redir);
+                    ssl.Write(rb, 0, rb.Length); ssl.Flush();
+                    if (_log != null) _log.Write("302 " + method + " " + host + path + "  (404 -> /404 via " + chosenMirror + ")");
+                    return;
+                }
                 if (_log != null) _log.Write((int)resp.StatusCode + " " + method + " " + host + path + "  (via " + chosenMirror + (chosenMirror == host && ChainEnabled() ? " + chain " + ChainLabel() : "") + ")");
                 bool chunked = false;
                 foreach (var h in resp.Headers) if (h.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) chunked = true;
@@ -610,6 +664,43 @@ namespace GhProxyClient
                         while ((n = src.Read(buf, 0, buf.Length)) > 0) ssl.Write(buf, 0, n);
                         ssl.Flush();
                     }
+                    return;
+                }
+                if (chunked)
+                {
+                    // stream immediately (git smart HTTP returns chunked packs); buffering made clone appear stalled
+                    var hdr = new StringBuilder();
+                    hdr.Append("HTTP/1.1 ").Append((int)resp.StatusCode).Append(' ').Append(resp.ReasonPhrase).Append("\r\n");
+                    foreach (var h in resp.Headers)
+                    {
+                        if (h.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                        foreach (var v in h.Value) hdr.Append(h.Key).Append(": ").Append(v).Append("\r\n");
+                    }
+                    foreach (var h in resp.Content.Headers)
+                    {
+                        if (h.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                        foreach (var v in h.Value) hdr.Append(h.Key).Append(": ").Append(v).Append("\r\n");
+                    }
+                    hdr.Append("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+                    var hb = Encoding.ASCII.GetBytes(hdr.ToString());
+                    ssl.Write(hb, 0, hb.Length); ssl.Flush();
+                    using (resp)
+                    using (var src = resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
+                    {
+                        var buf = new byte[65536]; int n;
+                        while ((n = src.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            var ch = Encoding.ASCII.GetBytes(n.ToString("x") + "\r\n");
+                            ssl.Write(ch, 0, ch.Length);
+                            ssl.Write(buf, 0, n);
+                            ssl.Write(new byte[] { 13, 10 }, 0, 2);
+                            ssl.Flush();
+                        }
+                    }
+                    var end = Encoding.ASCII.GetBytes("0\r\n\r\n");
+                    ssl.Write(end, 0, end.Length); ssl.Flush();
                     return;
                 }
                 // buffer body to avoid chunked/transfer-encoding mismatch
@@ -1127,6 +1218,11 @@ namespace GhProxyClient
         }
     }
 
+    internal class NoFocusButton : Button
+    {
+        protected override bool ShowFocusCues { get { return false; } }
+    }
+
     internal class MainForm : Form
     {
         private readonly TextBox log = new TextBox();
@@ -1170,12 +1266,14 @@ namespace GhProxyClient
             chain.Text = Settings.ChainProxy; chain.AutoSize = false; chain.Dock = DockStyle.Fill;
             var chainWrap = new Panel { Left = 76, Top = 12, Width = 283, Height = 20, BackColor = Color.White };
             chainWrap.Controls.Add(chain);
+            AddInputBorder(chainWrap);
             _chainWrap = chainWrap;
             var lblP = new Label { Text = "代理端口", Left = 367, Top = 17, AutoSize = true };
             _lblP = lblP;
             port.Text = Settings.Port.ToString(); port.AutoSize = false; port.Dock = DockStyle.Fill;
             var portWrap = new Panel { Left = 431, Top = 12, Width = 57, Height = 20, BackColor = Color.White };
             portWrap.Controls.Add(port);
+            AddInputBorder(portWrap);
             _portWrap = portWrap;
 
             toggleBtn.Text = "开启代理"; toggleBtn.Left = 496; toggleBtn.Top = 12; toggleBtn.Width = 82;
@@ -1200,7 +1298,7 @@ namespace GhProxyClient
                 TextAlign = System.Drawing.ContentAlignment.MiddleRight,
                 Padding = new Padding(0, 0, 12, 0)
             };
-            var themeBtn = new Button
+            var themeBtn = new NoFocusButton
             {
                 Text = "☾", TabStop = false, FlatStyle = FlatStyle.Flat,
                 Font = new System.Drawing.Font("Microsoft YaHei UI", 11F)
@@ -1212,8 +1310,8 @@ namespace GhProxyClient
             _bottom = bottom; _stats = stats; _themeBtn = themeBtn;
             Action layoutBottom = () =>
             {
-                themeBtn.SetBounds(4, 1, 26, bottom.ClientSize.Height - 2);
-                stats.SetBounds(34, 0, Math.Max(0, bottom.ClientSize.Width - 34), bottom.ClientSize.Height);
+                themeBtn.SetBounds(12, 1, 26, bottom.ClientSize.Height - 2);
+                stats.SetBounds(42, 0, Math.Max(0, bottom.ClientSize.Width - 42), bottom.ClientSize.Height);
             };
             bottom.Resize += (s, e) => layoutBottom();
             layoutBottom();
@@ -1267,8 +1365,41 @@ namespace GhProxyClient
                 catch (Exception ex) { logger.Write("开机启动设置失败: " + ex.Message); refreshStartup(); }
             };
             miStartup.Click += (s, e) => setStartup(miStartup.Checked);
-            menu.Opening += (s, e) => refreshStartup();
+
+            Func<string> gitProxyUrl = () =>
+            {
+                int p;
+                if (!int.TryParse((port.Text ?? "").Trim(), out p)) p = Settings.Port;
+                return "http://127.0.0.1:" + p;
+            };
+            var miGitProxy = new ToolStripMenuItem("git代理") { CheckOnClick = true };
+            Action refreshGitProxy = () =>
+            {
+                string val;
+                miGitProxy.Checked = GetGitProxy(out val) &&
+                    string.Equals((val ?? "").Trim(), gitProxyUrl(), StringComparison.OrdinalIgnoreCase);
+            };
+            miGitProxy.Click += (s, e) =>
+            {
+                var url = gitProxyUrl();
+                if (miGitProxy.Checked)
+                {
+                    if (SetGitProxy(url)) logger.Write("git 代理已设置: " + url);
+                    else
+                    {
+                        miGitProxy.Checked = false;
+                        logger.Write("git 代理设置失败（请确认已安装 git）");
+                    }
+                }
+                else
+                {
+                    UnsetGitProxy();
+                    logger.Write("git 代理设置已删除");
+                }
+            };
+            menu.Opening += (s, e) => { refreshStartup(); refreshGitProxy(); };
             refreshStartup();
+            refreshGitProxy();
             var miExit = new ToolStripMenuItem("退出");
             miExit.Click += (s, e) =>
             {
@@ -1278,6 +1409,7 @@ namespace GhProxyClient
             };
             menu.Items.Add(miShow);
             menu.Items.Add(miStartup);
+            menu.Items.Add(miGitProxy);
             menu.Items.Add(miExit);
             _tray = new NotifyIcon { Icon = Icon ?? appIcon, Text = "GitHub Proxy Client", ContextMenuStrip = menu, Visible = true };
             _tray.DoubleClick += (s, e) => RestoreFromTray();
@@ -1316,6 +1448,22 @@ namespace GhProxyClient
                 try { SetWindowTheme(scrollCtl.Handle, dark ? "DarkMode_Explorer" : "Explorer", null); scrollCtl.Invalidate(); }
                 catch { }
             }
+        }
+
+        private static void AddInputBorder(Panel p)
+        {
+            p.Paint += (s, e) =>
+            {
+                if (!Settings.Dark) return;
+                int w = p.ClientSize.Width, h = p.ClientSize.Height;
+                using (var br = new SolidBrush(Color.FromArgb(140, 140, 140)))
+                {
+                    e.Graphics.FillRectangle(br, 0, 0, w, 1);
+                    e.Graphics.FillRectangle(br, 0, h - 1, w, 1);
+                    e.Graphics.FillRectangle(br, 0, 0, 1, h);
+                    e.Graphics.FillRectangle(br, w - 1, 0, 1, h);
+                }
+            };
         }
 
         private static void CenterInput(TextBox tb, Panel wrap)
@@ -1364,7 +1512,10 @@ namespace GhProxyClient
                 {
                     var itb = (TextBox)wp.Controls[0];
                     itb.BackColor = boxBg; itb.ForeColor = boxFg;
+                    itb.BorderStyle = d ? BorderStyle.None : BorderStyle.Fixed3D;
+                    wp.Padding = d ? new Padding(1) : new Padding(0);
                     wp.BackColor = boxBg;
+                    wp.Invalidate();
                     continue;
                 }
                 var tb = c as TextBox;
@@ -1373,14 +1524,16 @@ namespace GhProxyClient
                 if (b != null)
                 {
                     b.FlatStyle = d ? FlatStyle.Flat : FlatStyle.Standard;
-                    b.UseVisualStyleBackColor = !d;
-                    b.BackColor = d ? Color.FromArgb(60, 60, 64) : SystemColors.Control;
+                    b.UseVisualStyleBackColor = false;
+                    b.BackColor = d ? Color.FromArgb(60, 60, 64) : Color.White;
                     b.ForeColor = fg;
                     b.FlatAppearance.BorderColor = Color.FromArgb(95, 95, 100);
                 }
             }
+            _themeBtn.FlatStyle = FlatStyle.Flat;
             _themeBtn.BackColor = bg;
             _themeBtn.ForeColor = d ? Color.Gold : Color.FromArgb(70, 70, 70);
+            _themeBtn.FlatAppearance.BorderSize = 0;
             _themeBtn.FlatAppearance.MouseOverBackColor = bg;
             _themeBtn.FlatAppearance.MouseDownBackColor = bg;
             _themeBtn.Text = d ? "☀" : "☾";
@@ -1487,6 +1640,51 @@ namespace GhProxyClient
                 ApplyDarkChrome(dlg.Handle, tb, Settings.Dark);
             };
             dlg.ShowDialog(this);
+        }
+
+        private static bool RunGit(string args, out string output)
+        {
+            output = "";
+            try
+            {
+                var psi = new ProcessStartInfo("git", args)
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8
+                };
+                using (var p = Process.Start(psi))
+                {
+                    output = p.StandardOutput.ReadToEnd();
+                    p.StandardError.ReadToEnd();
+                    if (!p.WaitForExit(5000)) { try { p.Kill(); } catch { } return false; }
+                    return p.ExitCode == 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        private static bool GetGitProxy(out string value)
+        {
+            string o;
+            bool ok = RunGit("config --global --get http.https://github.com.proxy", out o);
+            value = ok ? o.Trim() : "";
+            return ok && value.Length > 0;
+        }
+
+        private static bool SetGitProxy(string url)
+        {
+            string o;
+            if (!RunGit("config --global http.https://github.com.proxy \"" + url + "\"", out o)) return false;
+            return GetGitProxy(out o) && string.Equals(o.Trim(), url, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void UnsetGitProxy()
+        {
+            string o;
+            RunGit("config --global --unset-all http.https://github.com.proxy", out o);
         }
 
         private static string FmtBytes(long b)
