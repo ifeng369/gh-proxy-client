@@ -89,6 +89,12 @@ namespace GhProxyClient
 
     internal static class Mirrors
     {
+        // mirrors verified to serve full github.com HTML pages
+        public static readonly HashSet<string> HtmlHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "xsadwsd.kdns.fr",
+            "gh.ifeng369.top",
+            "ghp.keleyaa.com"
+        };
         public static string[] List = new[] {
             "https://gh-proxy.com/",
             "https://xsadwsd.kdns.fr/",
@@ -551,10 +557,35 @@ namespace GhProxyClient
                 return;
             }
 
-            // build candidate upstreams from all mirrors (concurrent, skip failures)
-            var candidates = new List<Tuple<string,string>>();
-            for (int mi = 0; mi < Mirrors.List.Length; mi++)
+            // full github.com HTML pages only go through mirrors known to serve them
+            bool htmlPage = IsGithub(host) && host == "github.com" &&
+                !path.EndsWith(".git", StringComparison.OrdinalIgnoreCase) &&
+                !path.EndsWith("/info/refs", StringComparison.OrdinalIgnoreCase) &&
+                !path.Contains("/releases/download/") &&
+                !path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) &&
+                !path.StartsWith("/raw/", StringComparison.OrdinalIgnoreCase) &&
+                path.IndexOf(".git/", StringComparison.OrdinalIgnoreCase) < 0;
+            var htmlOrder = new List<int>();
+            for (int i = 0; i < Mirrors.List.Length; i++)
             {
+                Uri mu;
+                if (Uri.TryCreate(Mirrors.List[i], UriKind.Absolute, out mu) && Mirrors.HtmlHosts.Contains(mu.Host))
+                    htmlOrder.Add(i);
+            }
+            int sticky = -1;
+            lock (Settings.Sticky) Settings.Sticky.TryGetValue(host, out sticky);
+            if (htmlPage && htmlOrder.Count > 0)
+            {
+                int pos = htmlOrder.IndexOf(sticky);
+                if (pos > 0)
+                {
+                    int prev = htmlOrder[pos]; htmlOrder.RemoveAt(pos); htmlOrder.Insert(0, prev);
+                }
+            }
+            var candidates = new List<Tuple<string,string>>();
+            for (int i = 0; i < (htmlPage ? htmlOrder.Count : Mirrors.List.Length); i++)
+            {
+                int mi = htmlPage ? htmlOrder[i] : i;
                 var rrw = Rewrite(host, path, query, mi);
                 string uh = rrw.Item1;
                 string up = rrw.Item2;
@@ -573,8 +604,6 @@ namespace GhProxyClient
                     ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
                     return;
                 }
-                int sticky = -1;
-                lock (Settings.Sticky) Settings.Sticky.TryGetValue(host, out sticky);
                 FetchResult fr = null;
                 if (sticky >= 0 && sticky < Mirrors.List.Length)
                 {
@@ -613,7 +642,7 @@ namespace GhProxyClient
                 {
                     // last resort: mirrors are all down, go direct/chain instead of showing 502
                     byte[] rawResp;
-                    if (TryRawFetch(method, host, path, query, headers, body, out rawResp))
+                    if (!htmlPage && TryRawFetch(method, host, path, query, headers, body, out rawResp))
                     {
                         string firstLine = Encoding.ASCII.GetString(rawResp, 0, Math.Min(rawResp.Length, 24));
                         if ((method == "GET" || method == "HEAD") && path != "/404" &&
