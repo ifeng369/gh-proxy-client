@@ -96,6 +96,10 @@ namespace GhProxyClient
             "https://tvv.tw/",
             "https://ghproxy.imciel.com/",
             "https://fastgit.cc/",
+            "https://ghproxy.felicity.land/",
+            "https://gh.monlor.com/",
+            "https://ghp.keleyaa.com/",
+            "https://ghproxy.monkeyray.net/",
             "jsdelivr"
         };
     }
