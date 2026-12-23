@@ -90,11 +90,7 @@ namespace GhProxyClient
     internal static class Mirrors
     {
         // mirrors verified to serve full github.com HTML pages
-        public static readonly HashSet<string> HtmlHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-            "xsadwsd.kdns.fr",
-            "gh.ifeng369.top",
-            "ghp.keleyaa.com"
-        };
+        public static HashSet<string> HtmlHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public static string[] List = new[] {
             "https://gh-proxy.com/",
             "https://xsadwsd.kdns.fr/",
@@ -1059,7 +1055,7 @@ namespace GhProxyClient
         }
 
         // shortcut: chain proxy supports HTTP(S) proxy (CONNECT) only; socks:// needs a local http bridge
-        private static WebProxy ChainWebProxy()
+        internal static WebProxy ChainWebProxy()
         {
             string s = (Settings.ChainProxy ?? "").Trim();
             if (s.Length == 0) return null;
@@ -1292,6 +1288,7 @@ namespace GhProxyClient
             AutoScaleMode = AutoScaleMode.None;
             Font = new System.Drawing.Font("Microsoft YaHei UI", 9F);
             Settings.Load();
+            DetectHtmlMirrors();
 
             var top = new Panel { Dock = DockStyle.Top, Height = 46 };
             _top = top;
@@ -1597,6 +1594,52 @@ namespace GhProxyClient
             BringToFront();
         }
 
+        // probe all mirrors in parallel once on startup and on proxy list save
+        public static void DetectHtmlMirrors()
+        {
+            var snapshot = Mirrors.List;
+            var hosts = new ConcurrentBag<string>();
+            Parallel.For(0, snapshot.Length, i =>
+            {
+                var m = snapshot[i];
+                if (m == "jsdelivr") return;
+                Uri mu;
+                if (Uri.TryCreate(m, UriKind.Absolute, out mu) && ProbeHtml(m)) hosts.Add(mu.Host);
+            });
+            Mirrors.HtmlHosts = new HashSet<string>(hosts, StringComparer.OrdinalIgnoreCase);
+        }
+
+        // probe a mirror with a known-existing GitHub HTML page; true only on real GitHub 200 HTML
+        private static bool ProbeHtml(string mirror)
+        {
+            Uri mu;
+            if (!Uri.TryCreate(mirror, UriKind.Absolute, out mu) || mu.Scheme != "https" && mu.Scheme != "http") return false;
+            string baseUrl = mirror.EndsWith("/") ? mirror : mirror + "/";
+            var handler = new HttpClientHandler
+            {
+                UseProxy = false, AllowAutoRedirect = false,
+                ServerCertificateCustomValidationCallback = (m, c, ch, e) => true
+            };
+            var wp = ProxyEngine.ChainWebProxy();
+            if (wp != null) { handler.UseProxy = true; handler.Proxy = wp; }
+            using (var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) })
+            {
+                var req = new HttpRequestMessage(HttpMethod.Get, baseUrl + "https://github.com/ifeng369/gh-proxy-client");
+                req.Headers.TryAddWithoutValidation("User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36");
+                try
+                {
+                    var resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult();
+                    bool ok = (int)resp.StatusCode == 200 && resp.Headers.Contains("x-github-request-id") &&
+                        resp.Content.Headers.ContentType != null &&
+                        resp.Content.Headers.ContentType.MediaType == "text/html";
+                    try { resp.Dispose(); } catch { }
+                    return ok;
+                }
+                catch { return false; }
+            }
+        }
+
         private void ShowProxyListDialog()
         {
             float df = 1f;
@@ -1662,8 +1705,9 @@ namespace GhProxyClient
                 list.Add("jsdelivr");
                 Mirrors.List = list.ToArray();
                 lock (Settings.Sticky) Settings.Sticky.Clear();
+                DetectHtmlMirrors();
                 Settings.Save();
-                logger.Write("代理列表已更新，共 " + shown + " 个");
+                logger.Write("代理列表已更新，共 " + shown + " 个，支持完整网页 " + Mirrors.HtmlHosts.Count + " 个");
                 dlg.Close();
             };
             dlg.Shown += (s, e) =>
