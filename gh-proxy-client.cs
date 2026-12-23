@@ -638,7 +638,7 @@ namespace GhProxyClient
                 {
                     // last resort: mirrors are all down, go direct/chain instead of showing 502
                     byte[] rawResp;
-                    if (!htmlPage && TryRawFetch(method, host, path, query, headers, body, out rawResp))
+                    if (TryRawFetch(method, host, path, query, headers, body, out rawResp))
                     {
                         string firstLine = Encoding.ASCII.GetString(rawResp, 0, Math.Min(rawResp.Length, 24));
                         if ((method == "GET" || method == "HEAD") && path != "/404" &&
