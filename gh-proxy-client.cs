@@ -304,6 +304,7 @@ namespace GhProxyClient
         private static volatile bool _running;
         private static X509Certificate2 _leaf;
         private static Logger _log;
+        public static Logger Log;
         public static bool IsRunning { get { return _running; } }
 
         public static void Start(int port, int mirror, Logger log)
@@ -311,6 +312,7 @@ namespace GhProxyClient
             try { ServicePointManager.DefaultConnectionLimit = 64; ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; } catch { }
             if (_running) return;
             _log = log;
+            Log = log;
             Settings.Mirror = mirror;
             EnsureCert(log);
             _listener = new TcpListener(IPAddress.Loopback, port);
@@ -1288,6 +1290,7 @@ namespace GhProxyClient
             AutoScaleMode = AutoScaleMode.None;
             Font = new System.Drawing.Font("Microsoft YaHei UI", 9F);
             Settings.Load();
+            ProxyEngine.Log = logger;
             DetectHtmlMirrors();
 
             var top = new Panel { Dock = DockStyle.Top, Height = 46 };
@@ -1604,12 +1607,20 @@ namespace GhProxyClient
                 var m = snapshot[i];
                 if (m == "jsdelivr") return;
                 Uri mu;
-                if (Uri.TryCreate(m, UriKind.Absolute, out mu) && ProbeHtml(m)) hosts.Add(mu.Host);
+                if (Uri.TryCreate(m, UriKind.Absolute, out mu) && ProbeHtmlWithRetry(m)) hosts.Add(mu.Host);
             });
             Mirrors.HtmlHosts = new HashSet<string>(hosts, StringComparer.OrdinalIgnoreCase);
+            if (ProxyEngine.Log != null) ProxyEngine.Log.Write("HTML 探测完成，支持完整网页 " + Mirrors.HtmlHosts.Count + " 个: " + string.Join(", ", Mirrors.HtmlHosts));
         }
 
         // probe a mirror with a known-existing GitHub HTML page; true only on real GitHub 200 HTML
+        private static bool ProbeHtmlWithRetry(string mirror)
+        {
+            for (int attempt = 0; attempt < 2; attempt++)
+                if (ProbeHtml(mirror)) return true;
+            return false;
+        }
+
         private static bool ProbeHtml(string mirror)
         {
             Uri mu;
