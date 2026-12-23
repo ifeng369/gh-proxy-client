@@ -100,6 +100,9 @@ namespace GhProxyClient
             "https://gh.monlor.com/",
             "https://ghp.keleyaa.com/",
             "https://ghproxy.monkeyray.net/",
+            "https://cfgh.ikgy.top/",
+            "https://ghgo.de5.net/",
+            "https://gh.beimengvv.xyz/",
             "jsdelivr"
         };
     }
