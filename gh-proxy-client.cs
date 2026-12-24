@@ -1068,6 +1068,17 @@ namespace GhProxyClient
                 return;
             }
 
+            // GitHub telemetry/beacon requests are noisy and are blocked by most mirrors
+            bool telemetry = (host == "collector.github.com" ||
+                (host == "api.github.com" && path.StartsWith("/_private/browser/", StringComparison.OrdinalIgnoreCase)) ||
+                (host == "github.com" && path == "/github/collect")) && method == "POST";
+            if (telemetry)
+            {
+                var okResp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                ssl.Write(Encoding.ASCII.GetBytes(okResp), 0, okResp.Length); ssl.Flush();
+                return;
+            }
+
             // full github.com HTML pages only go through mirrors known to serve them
             bool htmlPage = IsGithub(host) && host == "github.com" &&
                 !path.EndsWith(".git", StringComparison.OrdinalIgnoreCase) &&
@@ -1078,10 +1089,8 @@ namespace GhProxyClient
                 path.IndexOf(".git/", StringComparison.OrdinalIgnoreCase) < 0;
             // HTML pages and CDN assets only go through mirrors that served them in probe
             bool assetPage = host == "github.githubassets.com";
-            bool knownOnly = htmlPage || assetPage ||
-                (host == "github.com" && method == "GET" && path.Split('/').Length <= 3 &&
-                 !path.EndsWith(".git", StringComparison.OrdinalIgnoreCase));
-            var allowed = htmlPage || host == "github.com" ? Mirrors.HtmlHosts : Mirrors.AssetHosts;
+            bool knownOnly = htmlPage;
+            var allowed = Mirrors.HtmlHosts;
             var mirrorIndices = new List<int>();
             for (int i = 0; i < Mirrors.List.Length; i++)
             {
@@ -1121,15 +1130,16 @@ namespace GhProxyClient
                 }
                 // race top candidates concurrently: fastest healthy mirror wins
                 int firstBatch = Math.Min(8, orderedCandidates.Count);
-                var fr = ConcurrentFetch(orderedCandidates.GetRange(0, firstBatch), method, host, headers, body, knownOnly);
+                var fr = ConcurrentFetch(orderedCandidates.GetRange(0, firstBatch), method, host, headers, body, htmlPage);
                 HttpResponseMessage resp = fr.Resp;
                 string chosenMirror = fr.Mirror;
                 if (resp == null && fr.FallbackResp != null)
                 {
                     resp = fr.FallbackResp; chosenMirror = fr.FallbackMirror + " [4xx]";
                 }
-                else if (resp == null && fr.Fallback404Resp != null && fr.Fallback404Mirrors.Count >= 2)
+                else if (resp == null && host == "github.com" && fr.Fallback404Resp != null && fr.Fallback404Mirrors.Count >= 2)
                 {
+                    // mirrors cache stale 404s for avatars/assets; only github.com pages can confirm a real 404
                     resp = fr.Fallback404Resp; chosenMirror = fr.Fallback404Mirror + " [404x" + fr.Fallback404Mirrors.Count + "]";
                 }
                 if (resp == null)
@@ -1143,6 +1153,7 @@ namespace GhProxyClient
                     }
                     throw new Exception("all mirrors failed: " + host + path);
                 }
+                FixRedirectLocation(resp);
                 if (_log != null) _log.Write((int)resp.StatusCode + " " + method + " " + host + path + "  (via " + chosenMirror + (chosenMirror == host && ChainEnabled() ? " + chain " + ChainLabel() : "") + ")");
                 bool chunked = false;
                 foreach (var h in resp.Headers) if (h.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) chunked = true;
@@ -1728,6 +1739,23 @@ namespace GhProxyClient
             return ms.ToArray();
         }
 
+        // mirrors return "/https://raw.githubusercontent.com/..." as a relative Location;
+        // rewrite it so the browser follows via the proxy's raw route instead of github.com/https://...
+        private static void FixRedirectLocation(HttpResponseMessage resp)
+        {
+            int code = (int)resp.StatusCode;
+            if (code < 300 || code >= 400 || resp.Headers.Location == null) return;
+            Uri loc = resp.Headers.Location;
+            string s = loc.IsAbsoluteUri ? loc.AbsoluteUri : loc.ToString();
+            string marker = "/https://";
+            int i = s.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (i < 0) return;
+            string rest = s.Substring(i + marker.Length);
+            Uri u;
+            if (!Uri.TryCreate("https://" + rest, UriKind.Absolute, out u)) return;
+            resp.Headers.Location = new Uri("https://" + u.Host + u.PathAndQuery, UriKind.Absolute);
+        }
+
         private static Tuple<string, string> Rewrite(string host, string path, string query, int mirrorIndex = -1)
         {
             string qs = string.IsNullOrEmpty(query) ? "" : "?" + query;
@@ -2020,8 +2048,8 @@ namespace GhProxyClient
             refreshSysProxy();
             menu.Items.Add(miShow);
             menu.Items.Add(miStartup);
-            menu.Items.Add(miSysProxy);
             menu.Items.Add(miGitProxy);
+            menu.Items.Add(miSysProxy);
             menu.Items.Add(miExit);
             _tray = new NotifyIcon { Icon = Icon ?? appIcon, Text = "GitHub Proxy Client", ContextMenuStrip = menu, Visible = true };
             _tray.DoubleClick += (s, e) => RestoreFromTray();
