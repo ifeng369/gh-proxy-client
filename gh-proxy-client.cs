@@ -374,8 +374,78 @@ namespace GhProxyClient
         internal const int BodyTimeout = 5000;
         internal const int HandshakeTimeout = 1000;
         private static readonly Random _rng = new Random();
-        private static volatile byte[] _faviconSvg;
-        private static readonly object _faviconLock = new object();
+
+        private sealed class CachedAsset
+        {
+            public string Head;
+            public byte[] Body;
+        }
+        private static readonly object _assetCacheLock = new object();
+        private static readonly Dictionary<string, CachedAsset> _assetCache =
+            new Dictionary<string, CachedAsset>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Queue<string> _assetCacheOrder = new Queue<string>();
+        private static long _assetCacheBytes;
+        private const long AssetCacheMaxBytes = 64L * 1024 * 1024;
+        private const int AssetCacheMaxItemBytes = 262144;
+
+        public static void ClearAssetCache()
+        {
+            lock (_assetCacheLock)
+            {
+                _assetCache.Clear();
+                _assetCacheOrder.Clear();
+                _assetCacheBytes = 0;
+            }
+        }
+
+        private static void PutAssetCache(string key, CachedAsset entry)
+        {
+            long size = entry.Head.Length + entry.Body.Length;
+            lock (_assetCacheLock)
+            {
+                if (_assetCache.ContainsKey(key)) return;
+                _assetCache[key] = entry;
+                _assetCacheOrder.Enqueue(key);
+                _assetCacheBytes += size;
+                while (_assetCacheBytes > AssetCacheMaxBytes && _assetCacheOrder.Count > 0)
+                {
+                    string oldest = _assetCacheOrder.Dequeue();
+                    CachedAsset old;
+                    if (_assetCache.TryGetValue(oldest, out old))
+                    {
+                        _assetCache.Remove(oldest);
+                        _assetCacheBytes -= old.Head.Length + old.Body.Length;
+                    }
+                }
+            }
+        }
+
+        private static bool IsCacheableAsset(string path)
+        {
+            return path.StartsWith("/assets/", StringComparison.OrdinalIgnoreCase) ||
+                   path == "/favicons/favicon.svg";
+        }
+
+        private static string BuildAssetHead(int status, string reason, HttpResponseMessage resp, byte[] body, string conn)
+        {
+            var sb = new StringBuilder();
+            sb.Append("HTTP/1.1 ").Append(status).Append(' ').Append(reason ?? "OK").Append("\r\n");
+            foreach (var h in resp.Headers)
+            {
+                if (h.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
+                if (h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                if (h.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                foreach (var v in h.Value) sb.Append(h.Key).Append(": ").Append(v).Append("\r\n");
+            }
+            foreach (var h in resp.Content.Headers)
+            {
+                if (h.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
+                if (h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                foreach (var v in h.Value) sb.Append(h.Key).Append(": ").Append(v).Append("\r\n");
+            }
+            sb.Append("Content-Length: ").Append(body.Length).Append("\r\nConnection: ").Append(conn).Append("\r\n\r\n");
+            return sb.ToString();
+        }
         private static int _active;
         private static long _total = 0;
         public static int ActiveConnections { get { return Volatile.Read(ref _active); } }
@@ -447,7 +517,7 @@ namespace GhProxyClient
             PooledTls c;
             while (q.TryDequeue(out c))
             {
-                if (c.Ssl.CanWrite && (DateTime.UtcNow - c.LastUsed).TotalSeconds < 30) return c;
+                if (c.Ssl.CanWrite && (DateTime.UtcNow - c.LastUsed).TotalSeconds < 300) return c;
                 CloseTls(c);
             }
             var tcp = ConnectIp(ip, 443);
@@ -1009,8 +1079,10 @@ namespace GhProxyClient
                         {
                             var ssl = new SslStream(stream, false);
                             ssl.AuthenticateAsServer(_leaf, false, SslProtocols.Tls12, false);
-                            ssl.ReadTimeout = 30000;
-                            HandleHttpOverSsl(ssl, host);
+                            ssl.ReadTimeout = 60000;
+                            // close the tunnel cleanly on timeout/reset; never fall through to
+                            // Tunnel(), which would write raw bytes into an established TLS stream
+                            try { HandleHttpOverSsl(ssl, host); } catch { }
                             try { ssl.Close(); } catch { }
                         }
                         catch (Exception ex)
@@ -1065,7 +1137,6 @@ namespace GhProxyClient
             byte[] carry = null;
             while (true)
             {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
             bool keepAlive = true;
             // read one request
             var ms = new MemoryStream();
@@ -1078,6 +1149,7 @@ namespace GhProxyClient
                 ms.Write(tmp, 0, n);
                 if (ms.Length > 65536) return;
             }
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             byte[] all = ms.ToArray();
             int idx = IndexOf(all, "\r\n\r\n") + 4;
             byte[] headBytes = new byte[idx];
@@ -1151,17 +1223,23 @@ namespace GhProxyClient
                 continue;
             }
 
-            // tiny immutable favicon: serve from memory after first success
-            bool favicon = host == "github.githubassets.com" && path == "/favicons/favicon.svg" && method == "GET";
-            byte[] fav = favicon ? _faviconSvg : null;
-            if (fav != null)
+            // immutable CDN assets: short-circuit reloads to avoid 500+ upstream races
+            string cacheKey = host + path;
+            bool cacheable = host == "github.githubassets.com" && method == "GET" && IsCacheableAsset(path);
+            if (cacheable)
             {
-                var okResp = "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nCache-Control: public, max-age=14400\r\nContent-Length: " + fav.Length + "\r\nConnection: " + conn + "\r\n\r\n";
-                var hb = Encoding.ASCII.GetBytes(okResp);
-                ssl.Write(hb, 0, hb.Length); ssl.Write(fav, 0, fav.Length); ssl.Flush();
-                if (_log != null) _log.Write("200 GET  " + host + path + "  " + sw.ElapsedMilliseconds + "ms  (via cache)");
-                if (!keepAlive) return;
-                continue;
+                CachedAsset cachedAsset;
+                lock (_assetCacheLock) _assetCache.TryGetValue(cacheKey, out cachedAsset);
+                if (cachedAsset != null)
+                {
+                    var hb = Encoding.ASCII.GetBytes(cachedAsset.Head);
+                    ssl.Write(hb, 0, hb.Length);
+                    if (cachedAsset.Body.Length > 0) ssl.Write(cachedAsset.Body, 0, cachedAsset.Body.Length);
+                    ssl.Flush();
+                    if (_log != null) _log.Write("200 GET  " + cacheKey + "  " + sw.ElapsedMilliseconds + "ms  (via cache)");
+                    if (!keepAlive) return;
+                    continue;
+                }
             }
 
             // full github.com HTML pages only go through mirrors known to serve them
@@ -1260,14 +1338,27 @@ namespace GhProxyClient
                     throw new Exception("all mirrors failed: " + host + path);
                 }
                 FixRedirectLocation(resp);
-                if (favicon && (int)resp.StatusCode == 200 && resp.Content is ByteArrayContent)
+                bool canCache = cacheable && (int)resp.StatusCode == 200 && resp.Content is ByteArrayContent;
+                byte[] assetBody = null;
+                if (canCache)
                 {
-                    byte[] cached;
-                    try { cached = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult(); } catch { cached = null; }
-                    if (cached != null && cached.Length > 0 && cached.Length < 65536)
-                        lock (_faviconLock) _faviconSvg = cached;
+                    try { assetBody = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult(); } catch { }
+                    if (assetBody != null && assetBody.Length > 0 && assetBody.Length < AssetCacheMaxItemBytes)
+                    {
+                        var cachedHead = BuildAssetHead(200, resp.ReasonPhrase, resp, assetBody, "close");
+                        PutAssetCache(cacheKey, new CachedAsset { Head = cachedHead, Body = assetBody });
+                    }
+                    else assetBody = null;
                 }
                 if (_log != null) _log.Write((int)resp.StatusCode + " " + method.PadRight(4) + " " + host + path + "  " + sw.ElapsedMilliseconds + "ms  (via " + chosenMirror + (chosenMirror == host && ChainEnabled() ? " + chain " + ChainLabel() : "") + ")");
+                if (canCache && assetBody != null)
+                {
+                    var hb = Encoding.ASCII.GetBytes(BuildAssetHead(200, resp.ReasonPhrase, resp, assetBody, conn));
+                    ssl.Write(hb, 0, hb.Length); ssl.Write(assetBody, 0, assetBody.Length); ssl.Flush();
+                    resp.Dispose();
+                    if (!keepAlive) return;
+                    continue;
+                }
                 bool chunked = false;
                 foreach (var h in resp.Headers) if (h.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) chunked = true;
                 foreach (var h in resp.Content.Headers) if (h.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) chunked = true;
@@ -1368,14 +1459,15 @@ namespace GhProxyClient
             }
             catch (Exception ex)
             {
+                if (ex is System.IO.IOException || ex is System.Net.Sockets.SocketException ||
+                    ex is ObjectDisposedException) return;
                 try
                 {
                     var msg = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     ssl.Write(Encoding.ASCII.GetBytes(msg), 0, msg.Length); ssl.Flush();
                 }
                 catch { }
-                var isIo = ex is System.IO.IOException || ex is System.Net.Sockets.SocketException;
-                if (!isIo && _log != null) _log.Write("请求失败: " + ex.GetType().Name + " " + ex.Message);
+                if (_log != null) _log.Write("请求失败: " + ex.GetType().Name + " " + ex.Message);
                 return;
             }
             }
@@ -2064,6 +2156,7 @@ namespace GhProxyClient
             clearLogBtn.Click += (s, e) =>
             {
                 log.Clear();
+                ProxyEngine.ClearAssetCache();
                 try { if (System.IO.File.Exists(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "run.log")))
                     System.IO.File.Delete(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "run.log")); } catch { }
             };
