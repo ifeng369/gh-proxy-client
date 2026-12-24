@@ -390,6 +390,7 @@ namespace GhProxyClient
             public override bool CanWrite { get { return _inner.CanWrite; } }
             public override long Length { get { return _inner.Length; } }
             public override long Position { get { return _inner.Position; } set { _inner.Position = value; } }
+            public override int ReadTimeout { get { return _inner.ReadTimeout; } set { _inner.ReadTimeout = value; } }
             public override void Flush() { _inner.Flush(); }
             public override int Read(byte[] buffer, int offset, int count) { return _inner.Read(buffer, offset, count); }
             public override long Seek(long offset, SeekOrigin origin) { return _inner.Seek(offset, origin); }
@@ -1008,6 +1009,7 @@ namespace GhProxyClient
                         {
                             var ssl = new SslStream(stream, false);
                             ssl.AuthenticateAsServer(_leaf, false, SslProtocols.Tls12, false);
+                            ssl.ReadTimeout = 30000;
                             HandleHttpOverSsl(ssl, host);
                             try { ssl.Close(); } catch { }
                         }
@@ -1059,9 +1061,15 @@ namespace GhProxyClient
 
         private static void HandleHttpOverSsl(SslStream ssl, string host)
         {
+            // reuse one CONNECT tunnel for multiple requests (HTTP/1.1 keep-alive)
+            byte[] carry = null;
+            while (true)
+            {
             var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool keepAlive = true;
             // read one request
             var ms = new MemoryStream();
+            if (carry != null && carry.Length > 0) { ms.Write(carry, 0, carry.Length); carry = null; }
             byte[] tmp = new byte[4096];
             while (!Contains(ms.ToArray(), "\r\n\r\n"))
             {
@@ -1098,9 +1106,21 @@ namespace GhProxyClient
                 var val = ln.Substring(c + 1).Trim();
                 headers[name] = val;
                 if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) int.TryParse(val, out contentLen);
+                if ((name.Equals("Connection", StringComparison.OrdinalIgnoreCase) ||
+                     name.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase)) &&
+                    val.IndexOf("close", StringComparison.OrdinalIgnoreCase) >= 0) keepAlive = false;
             }
+            if (parts[2].StartsWith("HTTP/1.0", StringComparison.OrdinalIgnoreCase) &&
+                !string.Join(";", headers.Keys).ToLowerInvariant().Contains("keep-alive")) keepAlive = false;
+            string conn = keepAlive ? "keep-alive" : "close";
 
             byte[] body = ReadBody(ssl, contentLen, leftover);
+            int bodyLen = contentLen > 0 ? contentLen : 0;
+            if (leftover.Length > bodyLen)
+            {
+                carry = new byte[leftover.Length - bodyLen];
+                Array.Copy(leftover, bodyLen, carry, 0, carry.Length);
+            }
 
             string path = target;
             string query = "";
@@ -1125,9 +1145,10 @@ namespace GhProxyClient
                 (host == "github.com" && path == "/github/collect")) && method == "POST";
             if (telemetry)
             {
-                var okResp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                var okResp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: " + conn + "\r\n\r\n";
                 ssl.Write(Encoding.ASCII.GetBytes(okResp), 0, okResp.Length); ssl.Flush();
-                return;
+                if (!keepAlive) return;
+                continue;
             }
 
             // tiny immutable favicon: serve from memory after first success
@@ -1135,11 +1156,12 @@ namespace GhProxyClient
             byte[] fav = favicon ? _faviconSvg : null;
             if (fav != null)
             {
-                var okResp = "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nCache-Control: public, max-age=14400\r\nContent-Length: " + fav.Length + "\r\nConnection: close\r\n\r\n";
+                var okResp = "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nCache-Control: public, max-age=14400\r\nContent-Length: " + fav.Length + "\r\nConnection: " + conn + "\r\n\r\n";
                 var hb = Encoding.ASCII.GetBytes(okResp);
                 ssl.Write(hb, 0, hb.Length); ssl.Write(fav, 0, fav.Length); ssl.Flush();
                 if (_log != null) _log.Write("200 GET  " + host + path + "  " + sw.ElapsedMilliseconds + "ms  (via cache)");
-                return;
+                if (!keepAlive) return;
+                continue;
             }
 
             // full github.com HTML pages only go through mirrors known to serve them
@@ -1160,9 +1182,11 @@ namespace GhProxyClient
                 byte[] rawResp;
                 if (TryRawFetchEx(method, host, path, query, headers, body, null, false, out rawResp))
                 {
-                    // TryRawFetchEx already logs this request
+                    // TryRawFetchEx already logs this request; rewrite its Connection header for keep-alive
+                    rawResp = SetConnection(rawResp, conn);
                     ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
-                    return;
+                    if (!keepAlive) return;
+                    continue;
                 }
             }
             // HTML pages and CDN assets only go through mirrors that served them in probe
@@ -1203,8 +1227,10 @@ namespace GhProxyClient
                 {
                     byte[] rawResp;
                     if (!TryRawFetch(method, host, path, query, headers, body, out rawResp)) throw new Exception("direct fetch failed");
+                    rawResp = SetConnection(rawResp, conn);
                     ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
-                    return;
+                    if (!keepAlive) return;
+                    continue;
                 }
                 // race top candidates concurrently: fastest healthy mirror wins
                 int firstBatch = Math.Min(8, orderedCandidates.Count);
@@ -1226,8 +1252,10 @@ namespace GhProxyClient
                     byte[] rawResp;
                     if (TryRawFetch(method, host, path, query, headers, body, out rawResp))
                     {
+                        rawResp = SetConnection(rawResp, conn);
                         ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
-                        return;
+                        if (!keepAlive) return;
+                        continue;
                     }
                     throw new Exception("all mirrors failed: " + host + path);
                 }
@@ -1261,7 +1289,7 @@ namespace GhProxyClient
                         if (h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
                         foreach (var v in h.Value) hdr.Append(h.Key).Append(": ").Append(v).Append("\r\n");
                     }
-                    hdr.Append("Content-Length: ").Append(contentLength).Append("\r\nConnection: close\r\n\r\n");
+                    hdr.Append("Content-Length: ").Append(contentLength).Append("\r\nConnection: ").Append(conn).Append("\r\n\r\n");
                     var hb = Encoding.ASCII.GetBytes(hdr.ToString());
                     ssl.Write(hb, 0, hb.Length); ssl.Flush();
                     using (resp)
@@ -1271,7 +1299,8 @@ namespace GhProxyClient
                         while ((n = src.Read(buf, 0, buf.Length)) > 0) ssl.Write(buf, 0, n);
                         ssl.Flush();
                     }
-                    return;
+                    if (!keepAlive) return;
+                    continue;
                 }
                 if (chunked)
                 {
@@ -1290,7 +1319,7 @@ namespace GhProxyClient
                         if (h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
                         foreach (var v in h.Value) hdr.Append(h.Key).Append(": ").Append(v).Append("\r\n");
                     }
-                    hdr.Append("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+                    hdr.Append("Transfer-Encoding: chunked\r\nConnection: ").Append(conn).Append("\r\n\r\n");
                     var hb = Encoding.ASCII.GetBytes(hdr.ToString());
                     ssl.Write(hb, 0, hb.Length); ssl.Flush();
                     using (resp)
@@ -1308,7 +1337,8 @@ namespace GhProxyClient
                     }
                     var end = Encoding.ASCII.GetBytes("0\r\n\r\n");
                     ssl.Write(end, 0, end.Length); ssl.Flush();
-                    return;
+                    if (!keepAlive) return;
+                    continue;
                 }
                 // buffer body to avoid chunked/transfer-encoding mismatch
                 using (resp)
@@ -1319,6 +1349,7 @@ namespace GhProxyClient
                     foreach (var h in resp.Headers)
                     {
                         if (h.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
                         foreach (var v in h.Value) sbFinal.Append(h.Key).Append(": ").Append(v).Append("\r\n");
                     }
                     foreach (var h in resp.Content.Headers)
@@ -1328,11 +1359,12 @@ namespace GhProxyClient
                         foreach (var v in h.Value) sbFinal.Append(h.Key).Append(": ").Append(v).Append("\r\n");
                     }
                     sbFinal.Append("Content-Length: ").Append(respBody.Length).Append("\r\n");
-                    sbFinal.Append("Connection: close\r\n\r\n");
+                    sbFinal.Append("Connection: ").Append(conn).Append("\r\n\r\n");
                     var outHead = Encoding.ASCII.GetBytes(sbFinal.ToString());
                     ssl.Write(outHead, 0, outHead.Length); ssl.Flush();
                     if (respBody.Length > 0) { ssl.Write(respBody, 0, respBody.Length); ssl.Flush(); }
                 }
+                if (!keepAlive) return;
             }
             catch (Exception ex)
             {
@@ -1344,7 +1376,38 @@ namespace GhProxyClient
                 catch { }
                 var isIo = ex is System.IO.IOException || ex is System.Net.Sockets.SocketException;
                 if (!isIo && _log != null) _log.Write("请求失败: " + ex.GetType().Name + " " + ex.Message);
+                return;
             }
+            }
+        }
+
+        private static byte[] SetConnection(byte[] rawResp, string conn)
+        {
+            int end = IndexOf(rawResp, "\r\n\r\n");
+            if (end < 0) return rawResp;
+            string head = Encoding.ASCII.GetString(rawResp, 0, end);
+            var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
+            var sb = new StringBuilder();
+            sb.Append(lines[0]).Append("\r\n");
+            bool done = false;
+            for (int i = 1; i < lines.Length; i++)
+            {
+                if (lines[i].StartsWith("Connection:", StringComparison.OrdinalIgnoreCase) ||
+                    lines[i].StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!done) { sb.Append("Connection: ").Append(conn).Append("\r\n"); done = true; }
+                    continue;
+                }
+                sb.Append(lines[i]).Append("\r\n");
+            }
+            if (!done) sb.Append("Connection: ").Append(conn).Append("\r\n");
+            sb.Append("\r\n");
+            byte[] hb = Encoding.ASCII.GetBytes(sb.ToString());
+            int bodyLen = rawResp.Length - end - 4;
+            byte[] result = new byte[hb.Length + bodyLen];
+            Buffer.BlockCopy(hb, 0, result, 0, hb.Length);
+            Buffer.BlockCopy(rawResp, end + 4, result, hb.Length, bodyLen);
+            return result;
         }
 
         private static bool TryRawFetch(string method, string host, string path, string query, Dictionary<string, string> headers, byte[] body, out byte[] response)
