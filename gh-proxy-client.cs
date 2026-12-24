@@ -74,6 +74,7 @@ namespace GhProxyClient
     internal static class Mirrors
     {
         public static HashSet<string> HtmlHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public static HashSet<string> AssetHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         // EWMA response-header latency in ms, separate for HTML pages and other requests; lower is faster
         private static readonly Dictionary<string,double> _latency = new Dictionary<string,double>(StringComparer.OrdinalIgnoreCase);
         private static string Key(string host, bool html) { return (html ? "H|" : "R|") + host; }
@@ -167,8 +168,15 @@ namespace GhProxyClient
     {
         public const string SourceUrl = "https://raw.githubusercontent.com/ifeng369/best-cf-ip/main/best-cf-ip.txt";
         public const int MaxIps = 12;
+        private sealed class IpStat
+        {
+            public double Latency;
+            public int Fails;
+            public DateTime FailUntil;
+        }
         private static readonly object _lock = new object();
         private static List<string> _ips = new List<string>();
+        private static readonly Dictionary<string,IpStat> _stats = new Dictionary<string,IpStat>(StringComparer.OrdinalIgnoreCase);
         private static string _raw = "";
         private static DateTime _lastFetch = DateTime.MinValue;
         private static int _generation;
@@ -185,35 +193,54 @@ namespace GhProxyClient
             return false;
         }
 
-        // Rotate start IP by mirror host so all mirrors don't hit the same CF edge IP.
-        public static string PickIp(string mirrorHost)
+        // Score each IP by recent latency and failures; mirror hash breaks ties to spread load.
+        public static string PickIp(string mirrorHost) { return Choose(mirrorHost, null); }
+
+        public static string NextIp(string mirrorHost, string failedIp) { return Choose(mirrorHost, failedIp); }
+
+        private static string Choose(string mirrorHost, string exclude)
         {
             lock (_lock)
             {
                 if (_ips.Count == 0 || !IsCandidateHost(mirrorHost)) return null;
                 int hash = 0;
                 foreach (char c in mirrorHost ?? "") hash = hash * 31 + c;
-                return _ips[Math.Abs(hash) % _ips.Count];
+                int start = Math.Abs(hash) % _ips.Count;
+                var now = DateTime.UtcNow;
+                string best = null; double bestScore = double.MaxValue;
+                for (int k = 0; k < _ips.Count; k++)
+                {
+                    string ip = _ips[(start + k) % _ips.Count];
+                    if (ip == exclude) continue;
+                    IpStat st;
+                    double score;
+                    // keep per-mirror spread strong; global stats only penalize bad/slow IPs
+                    if (!_stats.TryGetValue(ip, out st)) score = k * 800;
+                    else score = (st.FailUntil > now ? 30000 : 0) + st.Fails * 2500 + (st.Latency > 0 ? st.Latency * 0.25 : 750) + k * 800;
+                    if (score < bestScore) { bestScore = score; best = ip; }
+                }
+                return best;
             }
         }
 
-        public static string NextIp(string mirrorHost, string failedIp)
+        public static void Report(string ip, double ms, bool ok)
         {
+            if (string.IsNullOrEmpty(ip)) return;
             lock (_lock)
             {
-                if (_ips.Count == 0) return null;
-                int hash = 0;
-                foreach (char c in mirrorHost ?? "") hash = hash * 31 + c;
-                int start = Math.Abs(hash) % _ips.Count;
-                int idx = _ips.FindIndex(x => x == failedIp);
-                if (idx < 0) idx = start;
-                int limit = Math.Min(MaxIps, _ips.Count);
-                for (int k = 1; k < limit; k++)
+                IpStat st;
+                if (!_stats.TryGetValue(ip, out st)) { st = new IpStat(); _stats[ip] = st; }
+                if (ok)
                 {
-                    string ip = _ips[(idx + k) % _ips.Count];
-                    if (ip != failedIp) return ip;
+                    st.Fails = 0; st.FailUntil = DateTime.MinValue;
+                    st.Latency = st.Latency > 0 ? st.Latency * 0.8 + ms * 0.2 : ms;
                 }
-                return null;
+                else
+                {
+                    st.Fails++;
+                    st.Latency = 0;
+                    if (st.Fails >= 2) st.FailUntil = DateTime.UtcNow.AddSeconds(Math.Min(60, 10 * st.Fails));
+                }
             }
         }
 
@@ -258,6 +285,7 @@ namespace GhProxyClient
                 {
                     _raw = text;
                     _ips = ips;
+                    _stats.Clear();
                     _generation++;
                 }
                 if (ProxyEngine.Log != null) ProxyEngine.Log.Write("CF 优选 IP 已加载 " + ips.Count + " 个 (" + ips[0] + " ...)，已绑定到 CF 镜像连接");
@@ -368,6 +396,73 @@ namespace GhProxyClient
 
         private static readonly ConcurrentDictionary<string,HttpClient> _clients = new ConcurrentDictionary<string,HttpClient>();
 
+        private sealed class PooledTls
+        {
+            public TcpClient Tcp;
+            public SslStream Ssl;
+            public DateTime LastUsed;
+        }
+        private static readonly ConcurrentDictionary<string, ConcurrentQueue<PooledTls>> _tlsPool =
+            new ConcurrentDictionary<string, ConcurrentQueue<PooledTls>>(StringComparer.OrdinalIgnoreCase);
+
+        public static void ClearTlsPool()
+        {
+            foreach (var kv in _tlsPool)
+            {
+                ConcurrentQueue<PooledTls> q;
+                while (_tlsPool.TryGetValue(kv.Key, out q))
+                {
+                    PooledTls c;
+                    if (q.TryDequeue(out c)) CloseTls(c);
+                    else break;
+                }
+            }
+        }
+
+        private static void CloseTls(PooledTls c)
+        {
+            try { c.Ssl.Dispose(); } catch { }
+            try { c.Tcp.Close(); } catch { }
+        }
+
+        private static PooledTls AcquireTls(string key, string ip, string mirrorHost, System.Threading.CancellationToken token)
+        {
+            ConcurrentQueue<PooledTls> q = _tlsPool.GetOrAdd(key, _ => new ConcurrentQueue<PooledTls>());
+            PooledTls c;
+            while (q.TryDequeue(out c))
+            {
+                if (c.Ssl.CanWrite && (DateTime.UtcNow - c.LastUsed).TotalSeconds < 30) return c;
+                CloseTls(c);
+            }
+            var tcp = ConnectIp(ip, 443);
+            if (tcp == null || token.IsCancellationRequested) { if (tcp != null) try { tcp.Close(); } catch { } return null; }
+            tcp.ReceiveTimeout = BodyTimeout; tcp.SendTimeout = BodyTimeout;
+            var ssl = new SslStream(tcp.GetStream(), false, (a, b, ch, e) => true);
+            var auth = ssl.AuthenticateAsClientAsync(mirrorHost, null, SslProtocols.Tls12, false);
+            if (Task.WhenAny(auth, Task.Delay(MirrorHeaderTimeout, token)).GetAwaiter().GetResult() != auth)
+            {
+                CloseTls(new PooledTls { Tcp = tcp, Ssl = ssl });
+                return null;
+            }
+            auth.GetAwaiter().GetResult();
+            return new PooledTls { Tcp = tcp, Ssl = ssl, LastUsed = DateTime.UtcNow };
+        }
+
+        private static void ReleaseTls(string key, PooledTls c)
+        {
+            c.LastUsed = DateTime.UtcNow;
+            ConcurrentQueue<PooledTls> q = _tlsPool.GetOrAdd(key, _ => new ConcurrentQueue<PooledTls>());
+            if (q.Count < 3) q.Enqueue(c);
+            else CloseTls(c);
+        }
+
+        private static int ReadWithTimeout(SslStream ssl, byte[] buf, int timeout, System.Threading.CancellationToken token)
+        {
+            var rd = ssl.ReadAsync(buf, 0, buf.Length, token);
+            if (Task.WhenAny(rd, Task.Delay(timeout, token)).GetAwaiter().GetResult() != rd) return -1;
+            return rd.GetAwaiter().GetResult();
+        }
+
         // Fetch a mirror response over a chosen Cloudflare IP while keeping SNI/Host = mirrorHost.
         public static HttpResponseMessage FetchViaIpForProbe(string url, string mirrorHost, string ip, Dictionary<string,string> headers)
         {
@@ -384,12 +479,13 @@ namespace GhProxyClient
         {
             Uri u = new Uri(url);
             string path = u.PathAndQuery;
-            using (var tcp = ConnectIp(ip, 443))
+            string poolKey = ip + "|" + mirrorHost;
+            PooledTls c = null;
+            bool reusable = false;
+            try
             {
-                if (token.IsCancellationRequested) return null;
-                tcp.ReceiveTimeout = BodyTimeout; tcp.SendTimeout = BodyTimeout;
-                var ssl = new SslStream(tcp.GetStream(), false, (a, b, ch, e) => true);
-                ssl.AuthenticateAsClient(mirrorHost, null, SslProtocols.Tls12, false);
+                c = AcquireTls(poolKey, ip, mirrorHost, token);
+                if (c == null) return null;
                 var sb = new StringBuilder();
                 sb.Append(method).Append(' ').Append(path).Append(" HTTP/1.1\r\n");
                 sb.Append("Host: ").Append(mirrorHost).Append("\r\n");
@@ -400,61 +496,103 @@ namespace GhProxyClient
                     if (k.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
                     if (k.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
                     if (k.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
-                    if (k.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
                     if (k.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase)) continue;
                     sb.Append(k).Append(": ").Append(kv.Value).Append("\r\n");
                 }
                 if (body != null && body.Length > 0) sb.Append("Content-Length: ").Append(body.Length).Append("\r\n");
-                sb.Append("Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
+                sb.Append("Connection: keep-alive\r\n\r\n");
                 var head = Encoding.ASCII.GetBytes(sb.ToString());
-                ssl.WriteTimeout = MirrorHeaderTimeout;
-                ssl.Write(head, 0, head.Length);
-                if (body != null && body.Length > 0) ssl.Write(body, 0, body.Length);
-                ssl.Flush();
-                using (var ms = new MemoryStream())
+                c.Ssl.WriteTimeout = MirrorHeaderTimeout;
+                c.Ssl.Write(head, 0, head.Length);
+                if (body != null && body.Length > 0) c.Ssl.Write(body, 0, body.Length);
+                c.Ssl.Flush();
+                var raw = new MemoryStream();
+                var buf = new byte[65536];
+                int end = -1;
+                // response headers must arrive within MirrorHeaderTimeout
+                while (end < 0)
                 {
-                    var buf = new byte[65536];
+                    int n = ReadWithTimeout(c.Ssl, buf, MirrorHeaderTimeout, token);
+                    if (n <= 0) return null;
+                    raw.Write(buf, 0, n);
+                    end = IndexOf(raw.ToArray(), "\r\n\r\n");
+                }
+                string headStr = Encoding.ASCII.GetString(raw.ToArray(), 0, end);
+                var lines = headStr.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                var status = lines[0].Split(new[] { ' ' }, 3);
+                int code;
+                if (status.Length < 2 || !int.TryParse(status[1], out code)) return null;
+                bool chunked = false, serverClose = false;
+                int contentLength = -1;
+                foreach (var l in lines)
+                {
+                    if (l.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) && l.ToLowerInvariant().Contains("chunked")) chunked = true;
+                    else if (l.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                    { int v; if (int.TryParse(l.Substring(15).Trim(), out v)) contentLength = v; }
+                    else if (l.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase) && l.ToLowerInvariant().Contains("close")) serverClose = true;
+                }
+                int bodyStart = end + 4;
+                byte[] bodyBytes;
+                if (chunked)
+                {
+                    while (!TryDecodeChunked(raw.ToArray(), bodyStart, out bodyBytes))
+                    {
+                        int n = ReadWithTimeout(c.Ssl, buf, BodyTimeout, token);
+                        if (n <= 0) return null;
+                        raw.Write(buf, 0, n);
+                    }
+                }
+                else if (contentLength >= 0)
+                {
+                    while (raw.Length - bodyStart < contentLength)
+                    {
+                        int n = ReadWithTimeout(c.Ssl, buf, BodyTimeout, token);
+                        if (n <= 0) return null;
+                        raw.Write(buf, 0, n);
+                    }
+                    bodyBytes = new byte[contentLength];
+                    Array.Copy(raw.ToArray(), bodyStart, bodyBytes, 0, contentLength);
+                }
+                else
+                {
                     while (true)
                     {
-                        var rd = ssl.ReadAsync(buf, 0, buf.Length, token);
-                        if (Task.WhenAny(rd, Task.Delay(BodyTimeout, token)).GetAwaiter().GetResult() != rd) return null;
-                        int n = rd.GetAwaiter().GetResult();
+                        int n = ReadWithTimeout(c.Ssl, buf, BodyTimeout, token);
                         if (n <= 0) break;
-                        ms.Write(buf, 0, n);
+                        raw.Write(buf, 0, n);
                     }
-                    byte[] raw = ms.ToArray();
-                    int end = IndexOf(raw, "\r\n\r\n");
-                    if (end < 0) return null;
-                    string headStr = Encoding.ASCII.GetString(raw, 0, end);
-                    var lines = headStr.Split(new[] { "\r\n" }, StringSplitOptions.None);
-                    var status = lines[0].Split(new[] { ' ' }, 3);
-                    int code;
-                    if (status.Length < 2 || !int.TryParse(status[1], out code)) return null;
-                    bool chunked = false;
-                    foreach (var l in lines)
-                        if (l.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) && l.ToLowerInvariant().Contains("chunked")) chunked = true;
-                    byte[] bodyBytes = new byte[raw.Length - end - 4];
-                    Array.Copy(raw, end + 4, bodyBytes, 0, bodyBytes.Length);
-                    if (chunked) bodyBytes = DecodeChunked(bodyBytes);
-                    var resp = new HttpResponseMessage((HttpStatusCode)code) { Content = new ByteArrayContent(bodyBytes) };
-                    for (int i = 1; i < lines.Length; i++)
+                    byte[] all = raw.ToArray();
+                    bodyBytes = new byte[Math.Max(0, all.Length - bodyStart)];
+                    Array.Copy(all, bodyStart, bodyBytes, 0, bodyBytes.Length);
+                }
+                reusable = !serverClose && !token.IsCancellationRequested;
+                var resp = new HttpResponseMessage((HttpStatusCode)code) { Content = new ByteArrayContent(bodyBytes) };
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    int cc = lines[i].IndexOf(':');
+                    if (cc <= 0) continue;
+                    string key = lines[i].Substring(0, cc).Trim();
+                    string val = lines[i].Substring(cc + 1).Trim();
+                    if (key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
+                        key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                        key.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                    bool isContent = key.StartsWith("Content-", StringComparison.OrdinalIgnoreCase);
+                    try
                     {
-                        int c = lines[i].IndexOf(':');
-                        if (c <= 0) continue;
-                        string key = lines[i].Substring(0, c).Trim();
-                        string val = lines[i].Substring(c + 1).Trim();
-                        if (key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
-                            key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
-                            key.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
-                        bool isContent = key.StartsWith("Content-", StringComparison.OrdinalIgnoreCase);
-                        try
-                        {
-                            if (isContent) resp.Content.Headers.TryAddWithoutValidation(key, val);
-                            else resp.Headers.TryAddWithoutValidation(key, val);
-                        }
-                        catch { }
+                        if (isContent) resp.Content.Headers.TryAddWithoutValidation(key, val);
+                        else resp.Headers.TryAddWithoutValidation(key, val);
                     }
-                    return resp;
+                    catch { }
+                }
+                return resp;
+            }
+            catch { return null; }
+            finally
+            {
+                if (c != null)
+                {
+                    if (reusable) ReleaseTls(poolKey, c);
+                    else CloseTls(c);
                 }
             }
         }
@@ -525,11 +663,17 @@ namespace GhProxyClient
                         {
                             // try preferred CF IP, then one alternative if it fails, then fall back to normal DNS
                             rs = FetchViaIp(url, hostHeader, bindIp, method, headers, body, token);
-                            if (rs != null) usedIp = bindIp;
-                            if (rs == null)
+                            if (rs != null) { usedIp = bindIp; CfIpProvider.Report(bindIp, sw.Elapsed.TotalMilliseconds, true); }
+                            else CfIpProvider.Report(bindIp, MirrorHeaderTimeout, false);
+                            if (rs == null && sw.ElapsedMilliseconds < MirrorHeaderTimeout)
                             {
                                 string alt = CfIpProvider.NextIp(hostHeader, bindIp);
-                                if (alt != null) { rs = FetchViaIp(url, hostHeader, alt, method, headers, body, token); if (rs != null) usedIp = alt; }
+                                if (alt != null)
+                                {
+                                    rs = FetchViaIp(url, hostHeader, alt, method, headers, body, token);
+                                    if (rs != null) { usedIp = alt; CfIpProvider.Report(alt, sw.Elapsed.TotalMilliseconds, true); }
+                                    else CfIpProvider.Report(alt, MirrorHeaderTimeout, false);
+                                }
                             }
                             if (!string.IsNullOrEmpty(usedIp)) usedIps[hostHeader] = usedIp;
                             if (rs == null)
@@ -587,6 +731,7 @@ namespace GhProxyClient
                             {
                                 Mirrors.AddError(hostHeader);
                                 Mirrors.Record(hostHeader, BodyTimeout, htmlRank);
+                                if (!string.IsNullOrEmpty(usedIp)) CfIpProvider.Report(usedIp, BodyTimeout, false);
                                 try { rs.Dispose(); } catch { }
                                 return Tuple.Create((HttpResponseMessage)null, hostHeader);
                             }
@@ -931,15 +1076,17 @@ namespace GhProxyClient
                 !path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) &&
                 !path.StartsWith("/raw/", StringComparison.OrdinalIgnoreCase) &&
                 path.IndexOf(".git/", StringComparison.OrdinalIgnoreCase) < 0;
-            // HTML pages and githubassets CDN both need mirrors that serve real GitHub content
-            bool knownOnly = htmlPage || host == "github.githubassets.com" ||
+            // HTML pages and CDN assets only go through mirrors that served them in probe
+            bool assetPage = host == "github.githubassets.com";
+            bool knownOnly = htmlPage || assetPage ||
                 (host == "github.com" && method == "GET" && path.Split('/').Length <= 3 &&
                  !path.EndsWith(".git", StringComparison.OrdinalIgnoreCase));
+            var allowed = htmlPage || host == "github.com" ? Mirrors.HtmlHosts : Mirrors.AssetHosts;
             var mirrorIndices = new List<int>();
             for (int i = 0; i < Mirrors.List.Length; i++)
             {
                 Uri mu;
-                if (!knownOnly || (Uri.TryCreate(Mirrors.List[i], UriKind.Absolute, out mu) && Mirrors.HtmlHosts.Contains(mu.Host)))
+                if (!knownOnly || (Uri.TryCreate(Mirrors.List[i], UriKind.Absolute, out mu) && allowed.Contains(mu.Host)))
                     mirrorIndices.Add(i);
             }
             var orderedHosts = Mirrors.Ordered(ToHosts(mirrorIndices), htmlPage);
@@ -1118,10 +1265,12 @@ namespace GhProxyClient
                 using (var tcp = bindIp != null ? ConnectIp(bindIp, 443) : ConnectTcp(host, 443, !preferDirect && ChainEnabled()))
                 {
                     if (tcp == null) return false;
-                    tcp.ReceiveTimeout = 10000; tcp.SendTimeout = 5000;
+                    tcp.ReceiveTimeout = BodyTimeout; tcp.SendTimeout = BodyTimeout;
                     var ns = tcp.GetStream();
                     var ssl = new SslStream(ns, false, (a, b, ch, e) => true);
-                    ssl.AuthenticateAsClient(host, null, SslProtocols.Tls12, false);
+                    var auth = ssl.AuthenticateAsClientAsync(host, null, SslProtocols.Tls12, false);
+                    if (Task.WhenAny(auth, Task.Delay(MirrorHeaderTimeout)).GetAwaiter().GetResult() != auth) return false;
+                    auth.GetAwaiter().GetResult();
                     string pq = path + (string.IsNullOrEmpty(query) ? "" : "?" + query);
                     var sb = new StringBuilder();
                     sb.Append(method).Append(' ').Append(pq).Append(" HTTP/1.1\r\n");
@@ -1133,12 +1282,11 @@ namespace GhProxyClient
                         if (k.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
                         if (k.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
                         if (k.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (k.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
                         if (k.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase)) continue;
                         sb.Append(k).Append(": ").Append(kv.Value).Append("\r\n");
                     }
                     if (body != null && body.Length > 0) sb.Append("Content-Length: ").Append(body.Length).Append("\r\n");
-                    sb.Append("Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
+                    sb.Append("Connection: close\r\n\r\n");
                     var head = Encoding.UTF8.GetBytes(sb.ToString());
                     ssl.Write(head, 0, head.Length);
                     if (body != null && body.Length > 0) ssl.Write(body, 0, body.Length);
@@ -1190,6 +1338,30 @@ namespace GhProxyClient
                 }
             }
             catch { return false; }
+        }
+
+        private static bool TryDecodeChunked(byte[] all, int bodyStart, out byte[] decoded)
+        {
+            decoded = null;
+            int i = bodyStart;
+            var ms = new MemoryStream();
+            while (i < all.Length)
+            {
+                int j = i;
+                while (j + 1 < all.Length && !(all[j] == 13 && all[j + 1] == 10)) j++;
+                if (j + 1 >= all.Length) return false;
+                string sz = Encoding.ASCII.GetString(all, i, j - i).Trim();
+                int semi = sz.IndexOf(';');
+                if (semi >= 0) sz = sz.Substring(0, semi);
+                int n;
+                if (!int.TryParse(sz, System.Globalization.NumberStyles.HexNumber, null, out n)) return false;
+                i = j + 2;
+                if (n == 0) { decoded = ms.ToArray(); return true; }
+                if (i + n + 2 > all.Length) return false;
+                ms.Write(all, i, n);
+                i += n + 2;
+            }
+            return false;
         }
 
         internal static byte[] DecodeChunked(byte[] data)
@@ -1429,8 +1601,22 @@ namespace GhProxyClient
         private static TcpClient ConnectIp(string ip, int port)
         {
             var tcp = new TcpClient();
-            tcp.Connect(ip, port);
-            return tcp;
+            try
+            {
+                var conn = tcp.ConnectAsync(ip, port);
+                if (Task.WhenAny(conn, Task.Delay(MirrorHeaderTimeout)).GetAwaiter().GetResult() != conn)
+                {
+                    try { tcp.Close(); } catch { }
+                    return null;
+                }
+                conn.GetAwaiter().GetResult();
+                return tcp;
+            }
+            catch
+            {
+                try { tcp.Close(); } catch { }
+                return null;
+            }
         }
 
         private static TcpClient ConnectTcp(string host, int port, bool useChain)
@@ -1999,6 +2185,7 @@ namespace GhProxyClient
         {
             var snapshot = Mirrors.List;
             var hosts = new ConcurrentBag<string>();
+            var assets = new ConcurrentBag<string>();
             Parallel.For(0, snapshot.Length, i =>
             {
                 var m = snapshot[i];
@@ -2006,9 +2193,11 @@ namespace GhProxyClient
                 Uri mu;
                 if (!Uri.TryCreate(m, UriKind.Absolute, out mu)) return;
                 if (ProbeHtmlWithRetry(m)) hosts.Add(mu.Host);
+                if (ProbeAsset(m)) assets.Add(mu.Host);
             });
             Mirrors.HtmlHosts = new HashSet<string>(hosts, StringComparer.OrdinalIgnoreCase);
-            if (ProxyEngine.Log != null) ProxyEngine.Log.Write("HTML 探测完成，支持完整网页 " + Mirrors.HtmlHosts.Count + " 个: " + string.Join(", ", Mirrors.HtmlHosts));
+            Mirrors.AssetHosts = new HashSet<string>(assets, StringComparer.OrdinalIgnoreCase);
+            if (ProxyEngine.Log != null) ProxyEngine.Log.Write("探测完成 HTML " + Mirrors.HtmlHosts.Count + " 个: " + string.Join(", ", Mirrors.HtmlHosts) + " | 静态资源 " + Mirrors.AssetHosts.Count + " 个: " + string.Join(", ", Mirrors.AssetHosts));
         }
 
         // probe a mirror with a known-existing GitHub HTML page; true only on real GitHub 200 HTML
@@ -2061,6 +2250,52 @@ namespace GhProxyClient
                     bool ok = (int)resp.StatusCode == 200 && resp.Headers.Contains("x-github-request-id") &&
                         resp.Content.Headers.ContentType != null &&
                         resp.Content.Headers.ContentType.MediaType == "text/html";
+                    try { resp.Dispose(); } catch { }
+                    return ok;
+                }
+                catch { return false; }
+            }
+        }
+
+        private static bool ProbeAsset(string mirror)
+        {
+            Uri mu;
+            if (!Uri.TryCreate(mirror, UriKind.Absolute, out mu)) return false;
+            string baseUrl = mirror.EndsWith("/") ? mirror : mirror + "/";
+            string url = baseUrl + "https://github.githubassets.com/favicons/favicon.svg";
+            var hdrs = new Dictionary<string,string>();
+            hdrs["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+            string ip = CfIpProvider.IsCandidateHost(mu.Host) ? CfIpProvider.PickIp(mu.Host) : null;
+            if (ip != null)
+            {
+                var probe = ProxyEngine.FetchViaIpForProbe(url, mu.Host, ip, hdrs);
+                if (probe != null)
+                {
+                    bool ok = (int)probe.StatusCode == 200 &&
+                        probe.Content.Headers.ContentType != null &&
+                        probe.Content.Headers.ContentType.MediaType.Contains("svg");
+                    try { probe.Dispose(); } catch { }
+                    if (ok) { CfIpProvider.Report(ip, 300, true); return true; }
+                }
+                CfIpProvider.Report(ip, ProxyEngine.MirrorHeaderTimeout, false);
+            }
+            var handler = new HttpClientHandler
+            {
+                UseProxy = false, AllowAutoRedirect = false,
+                ServerCertificateCustomValidationCallback = (m, c, ch, e) => true
+            };
+            var wp = ProxyEngine.ChainWebProxy();
+            if (wp != null) { handler.UseProxy = true; handler.Proxy = wp; }
+            using (var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(4) })
+            {
+                var req = new HttpRequestMessage(HttpMethod.Get, url);
+                req.Headers.TryAddWithoutValidation("User-Agent", hdrs["User-Agent"]);
+                try
+                {
+                    var resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult();
+                    bool ok = (int)resp.StatusCode == 200 &&
+                        resp.Content.Headers.ContentType != null &&
+                        resp.Content.Headers.ContentType.MediaType.Contains("svg");
                     try { resp.Dispose(); } catch { }
                     return ok;
                 }
