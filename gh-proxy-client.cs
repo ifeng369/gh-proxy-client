@@ -16,6 +16,7 @@ using System.Diagnostics;
 using System.Security.Authentication;
 using System.Windows.Forms;
 using System.Drawing;
+using System.Linq;
 
 namespace GhProxyClient
 {
@@ -27,8 +28,6 @@ namespace GhProxyClient
         public static int Mirror = 0;
         public static string ChainProxy = "";
         public static bool Dark;
-        // host -> last working mirror index (persisted in config.ini)
-        public static readonly Dictionary<string,int> Sticky = new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
         public static void Load()
         {
             if (!File.Exists(IniPath)) { Save(); return; }
@@ -46,11 +45,6 @@ namespace GhProxyClient
                 if (k == "chain_proxy") ChainProxy = v;
                 if (k == "theme") Dark = string.Equals(v, "dark", StringComparison.OrdinalIgnoreCase);
                 if (k == "proxy" && v.Length > 0) proxies.Add(v);
-                if (k.StartsWith("sticky."))
-                {
-                    int idx;
-                    if (int.TryParse(v, out idx) && idx >= 0) Sticky[k.Substring(7)] = idx;
-                }
             }
             if (proxies.Count > 0)
             {
@@ -59,12 +53,6 @@ namespace GhProxyClient
                 foreach (var p in proxies) if (p != "jsdelivr") cleaned.Add(p);
                 cleaned.Add("jsdelivr");
                 Mirrors.List = cleaned.ToArray();
-            }
-            lock (Sticky)
-            {
-                var bad = new List<string>();
-                foreach (var kv in Sticky) if (kv.Value < 0 || kv.Value >= Mirrors.List.Length) bad.Add(kv.Key);
-                foreach (var kk in bad) Sticky.Remove(kk);
             }
         }
         private static readonly object _saveLock = new object();
@@ -78,10 +66,6 @@ namespace GhProxyClient
               .Append("\nchain_proxy = ").Append(ChainProxy)
               .Append("\ntheme = ").Append(Dark ? "dark" : "light").Append('\n');
             foreach (var p in Mirrors.List) if (p != "jsdelivr") sb.Append("proxy = ").Append(p).Append('\n');
-            lock (Sticky)
-            {
-                foreach (var kv in Sticky) sb.Append("sticky.").Append(kv.Key).Append(" = ").Append(kv.Value).Append('\n');
-            }
             File.WriteAllText(IniPath, sb.ToString());
             }
         }
@@ -89,24 +73,249 @@ namespace GhProxyClient
 
     internal static class Mirrors
     {
-        // mirrors verified to serve full github.com HTML pages
         public static HashSet<string> HtmlHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // EWMA response-header latency in ms, separate for HTML pages and other requests; lower is faster
+        private static readonly Dictionary<string,double> _latency = new Dictionary<string,double>(StringComparer.OrdinalIgnoreCase);
+        private static string Key(string host, bool html) { return (html ? "H|" : "R|") + host; }
+        public static void Record(string host, double ms, bool html)
+        {
+            if (string.IsNullOrEmpty(host)) return;
+            lock (_latency)
+            {
+                double sample = Math.Min(ms, 8000);
+                string k = Key(host, html);
+                double prev;
+                if (!_latency.TryGetValue(k, out prev)) _latency[k] = sample;
+                else _latency[k] = prev * 0.7 + sample * 0.3;
+            }
+        }
+        public static double Latency(string host, bool html)
+        {
+            lock (_latency)
+            {
+                double v;
+                return _latency.TryGetValue(Key(host, html), out v) ? v : 0;
+            }
+        }
+        public static void ResetLatency()
+        {
+            lock (_latency) _latency.Clear();
+        }
+        private static readonly Dictionary<string,int> _errors = new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
+        public static void AddError(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return;
+            lock (_errors)
+            {
+                int n; _errors.TryGetValue(host, out n);
+                _errors[host] = Math.Min(n + 1, 9999);
+            }
+        }
+        public static int Errors(string host)
+        {
+            lock (_errors)
+            {
+                int n; return _errors.TryGetValue(host, out n) ? n : 0;
+            }
+        }
+        public static List<string> Ordered(IEnumerable<string> hosts, bool html)
+        {
+            lock (_errors)
+            {
+                var list = new List<string>(hosts);
+                list.Sort((a, b) =>
+                {
+                    int ea, eb; _errors.TryGetValue(a, out ea); _errors.TryGetValue(b, out eb);
+                    if (ea != eb) return ea.CompareTo(eb);
+                    lock (_latency)
+                    {
+                        double la, lb;
+                        _latency.TryGetValue(Key(a, html), out la); _latency.TryGetValue(Key(b, html), out lb);
+                        return (la > 0 ? la : 4000).CompareTo(lb > 0 ? lb : 4000);
+                    }
+                });
+                return list;
+            }
+        }
         public static string[] List = new[] {
-            "https://gh-proxy.com/",
-            "https://xsadwsd.kdns.fr/",
-            "https://github.ednovas.xyz/",
-            "https://tvv.tw/",
-            "https://ghproxy.imciel.com/",
-            "https://fastgit.cc/",
-            "https://ghproxy.felicity.land/",
-            "https://gh.monlor.com/",
-            "https://ghp.keleyaa.com/",
-            "https://ghproxy.monkeyray.net/",
-            "https://cfgh.ikgy.top/",
-            "https://ghgo.de5.net/",
+            "https://github.akams.cn/",
+            "https://ghproxy.homeboyc.cn/",
+            "https://ghproxy.net/",
+            "https://bgithub.xyz/",
+            "https://gitclone.com/",
             "https://gh.beimengvv.xyz/",
+            "https://github.ednovas.xyz/",
+            "https://ghproxy.imciel.com/",
+            "https://gh-proxy.com/",
+            "https://ghproxy.felicity.land/",
+            "https://gh.ifeng369.top/",
+            "https://ghproxy.monkeyray.net/",
+            "https://ghgo.de5.net/",
+            "https://gh.monlor.com/",
+            "https://fastgit.cc/",
+            "https://tvv.tw/",
+            "https://ghp.keleyaa.com/",
+            "https://cfgh.ikgy.top/",
+            "https://xsadwsd.kdns.fr/",
+            "https://gh.hhsstt.cc.cd/",
             "jsdelivr"
         };
+    }
+
+    // Cloudflare optimized IP list fetched from best-cf-ip, used to bind CF mirror connections in-process.
+    internal static class CfIpProvider
+    {
+        public const string SourceUrl = "https://raw.githubusercontent.com/ifeng369/best-cf-ip/main/best-cf-ip.txt";
+        public const int MaxIps = 12;
+        private static readonly object _lock = new object();
+        private static List<string> _ips = new List<string>();
+        private static string _raw = "";
+        private static DateTime _lastFetch = DateTime.MinValue;
+        private static int _generation;
+
+        public static bool IsCandidateHost(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            foreach (var m in Mirrors.List)
+            {
+                Uri u;
+                if (m == "jsdelivr" || !Uri.TryCreate(m, UriKind.Absolute, out u)) continue;
+                if (u.Host.Equals(host, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        // Rotate start IP by mirror host so all mirrors don't hit the same CF edge IP.
+        public static string PickIp(string mirrorHost)
+        {
+            lock (_lock)
+            {
+                if (_ips.Count == 0 || !IsCandidateHost(mirrorHost)) return null;
+                int hash = 0;
+                foreach (char c in mirrorHost ?? "") hash = hash * 31 + c;
+                return _ips[Math.Abs(hash) % _ips.Count];
+            }
+        }
+
+        public static string NextIp(string mirrorHost, string failedIp)
+        {
+            lock (_lock)
+            {
+                if (_ips.Count == 0) return null;
+                int hash = 0;
+                foreach (char c in mirrorHost ?? "") hash = hash * 31 + c;
+                int start = Math.Abs(hash) % _ips.Count;
+                int idx = _ips.FindIndex(x => x == failedIp);
+                if (idx < 0) idx = start;
+                int limit = Math.Min(MaxIps, _ips.Count);
+                for (int k = 1; k < limit; k++)
+                {
+                    string ip = _ips[(idx + k) % _ips.Count];
+                    if (ip != failedIp) return ip;
+                }
+                return null;
+            }
+        }
+
+        public static int Generation { get { lock (_lock) return _generation; } }
+
+        public static int Count { get { lock (_lock) return _ips.Count; } }
+        public static string Info()
+        {
+            int n = Count;
+            if (n == 0) return "CF IP: 未加载";
+            return "CF 优选 IP: " + n + " 个";
+        }
+
+        public static void Refresh(bool force = false)
+        {
+            if (!force && (DateTime.UtcNow - _lastFetch).TotalMinutes < 20) return;
+            _lastFetch = DateTime.UtcNow;
+            try
+            {
+                // fetch directly without going through mirrors (avoids deadlock when mirrors are down)
+                byte[] resp;
+                if (!FetchSource(out resp)) return;
+                string text = Encoding.UTF8.GetString(resp);
+                var ips = new List<string>();
+                foreach (var raw in text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var line = raw.Trim();
+                    if (line.Length == 0 || line.StartsWith("#")) continue;
+                    int cut = line.IndexOf('#');
+                    if (cut > 0) line = line.Substring(0, cut).Trim();
+                    int colon = line.LastIndexOf(':');
+                    if (colon > 0) line = line.Substring(0, colon);
+                    System.Net.IPAddress ip;
+                    if (System.Net.IPAddress.TryParse(line, out ip) && ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                    {
+                        if (!ips.Contains(line)) ips.Add(line);
+                        if (ips.Count >= MaxIps) break;
+                    }
+                }
+                if (ips.Count == 0) return;
+                lock (_lock)
+                {
+                    _raw = text;
+                    _ips = ips;
+                    _generation++;
+                }
+                if (ProxyEngine.Log != null) ProxyEngine.Log.Write("CF 优选 IP 已加载 " + ips.Count + " 个 (" + ips[0] + " ...)，已绑定到 CF 镜像连接");
+            }
+            catch { }
+        }
+
+        public static void StartBackgroundRefresh()
+        {
+            var t = new System.Threading.Thread(() =>
+            {
+                while (true)
+                {
+                    try { Refresh(); } catch { }
+                    System.Threading.Thread.Sleep(60 * 1000);
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private static bool FetchSource(out byte[] response)
+        {
+            response = null;
+            try
+            {
+                Uri u = new Uri(SourceUrl);
+                string host = u.Host;
+                using (var tcp = ProxyEngine.ConnectExternal(host, 443))
+                {
+                    if (tcp == null) return false;
+                    tcp.ReceiveTimeout = 8000; tcp.SendTimeout = 5000;
+                    var ssl = new System.Net.Security.SslStream(tcp.GetStream(), false, (a, b, ch, e) => true);
+                    ssl.AuthenticateAsClient(host, null, System.Security.Authentication.SslProtocols.Tls12, false);
+                    string req = "GET " + u.PathAndQuery + " HTTP/1.1\r\nHost: " + host +
+                        "\r\nUser-Agent: Mozilla/5.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
+                    var head = Encoding.ASCII.GetBytes(req);
+                    ssl.Write(head, 0, head.Length); ssl.Flush();
+                    var ms = new MemoryStream();
+                    var buf = new byte[16384];
+                    int n;
+                    while ((n = ssl.Read(buf, 0, buf.Length)) > 0) ms.Write(buf, 0, n);
+                    byte[] raw = ms.ToArray();
+                    int end = ProxyEngine.IndexOf(raw, "\r\n\r\n");
+                    if (end < 0) return false;
+                    string status = Encoding.ASCII.GetString(raw, 0, Math.Min(end, 16));
+                    if (!status.StartsWith("HTTP/1.1 200")) return false;
+                    bool chunked = false;
+                    foreach (var l in Encoding.ASCII.GetString(raw, 0, end).Split(new[] { "\r\n" }, StringSplitOptions.None))
+                        if (l.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) && l.ToLowerInvariant().Contains("chunked")) chunked = true;
+                    byte[] body = new byte[raw.Length - end - 4];
+                    Array.Copy(raw, end + 4, body, 0, body.Length);
+                    response = chunked ? ProxyEngine.DecodeChunked(body) : body;
+                    return true;
+                }
+            }
+            catch { return false; }
+        }
     }
 
     internal class Logger
@@ -121,7 +330,9 @@ namespace GhProxyClient
 
     internal static class ProxyEngine
     {
-        // last working mirror per host lives in Settings.Sticky (persisted in config.ini)
+        internal const int MirrorHeaderTimeout = 2000;
+        internal const int BodyTimeout = 5000;
+        private static readonly Random _rng = new Random();
         private static int _active;
         private static long _total = 0;
         public static int ActiveConnections { get { return Volatile.Read(ref _active); } }
@@ -149,12 +360,104 @@ namespace GhProxyClient
 
         private class FetchResult
         {
-            public HttpResponseMessage Resp, FallbackResp;
+            public HttpResponseMessage Resp, FallbackResp, Fallback404Resp;
             public HttpClient Http, FallbackHttp;
-            public string Mirror = "", FallbackMirror = "";
+            public string Mirror = "", FallbackMirror = "", Fallback404Mirror = "";
+            public readonly HashSet<string> Fallback404Mirrors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
 
         private static readonly ConcurrentDictionary<string,HttpClient> _clients = new ConcurrentDictionary<string,HttpClient>();
+
+        // Fetch a mirror response over a chosen Cloudflare IP while keeping SNI/Host = mirrorHost.
+        public static HttpResponseMessage FetchViaIpForProbe(string url, string mirrorHost, string ip, Dictionary<string,string> headers)
+        {
+            try
+            {
+                using (var cts = new System.Threading.CancellationTokenSource(6000))
+                    return FetchViaIp(url, mirrorHost, ip, "GET", headers, null, cts.Token);
+            }
+            catch { return null; }
+        }
+
+        private static HttpResponseMessage FetchViaIp(string url, string mirrorHost, string ip, string method,
+            Dictionary<string,string> headers, byte[] body, System.Threading.CancellationToken token)
+        {
+            Uri u = new Uri(url);
+            string path = u.PathAndQuery;
+            using (var tcp = ConnectIp(ip, 443))
+            {
+                if (token.IsCancellationRequested) return null;
+                tcp.ReceiveTimeout = BodyTimeout; tcp.SendTimeout = BodyTimeout;
+                var ssl = new SslStream(tcp.GetStream(), false, (a, b, ch, e) => true);
+                ssl.AuthenticateAsClient(mirrorHost, null, SslProtocols.Tls12, false);
+                var sb = new StringBuilder();
+                sb.Append(method).Append(' ').Append(path).Append(" HTTP/1.1\r\n");
+                sb.Append("Host: ").Append(mirrorHost).Append("\r\n");
+                foreach (var kv in headers)
+                {
+                    string k = kv.Key;
+                    if (k.Equals("Host", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (k.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (k.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (k.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (k.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (k.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                    sb.Append(k).Append(": ").Append(kv.Value).Append("\r\n");
+                }
+                if (body != null && body.Length > 0) sb.Append("Content-Length: ").Append(body.Length).Append("\r\n");
+                sb.Append("Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
+                var head = Encoding.ASCII.GetBytes(sb.ToString());
+                ssl.WriteTimeout = MirrorHeaderTimeout;
+                ssl.Write(head, 0, head.Length);
+                if (body != null && body.Length > 0) ssl.Write(body, 0, body.Length);
+                ssl.Flush();
+                using (var ms = new MemoryStream())
+                {
+                    var buf = new byte[65536];
+                    while (true)
+                    {
+                        var rd = ssl.ReadAsync(buf, 0, buf.Length, token);
+                        if (Task.WhenAny(rd, Task.Delay(BodyTimeout, token)).GetAwaiter().GetResult() != rd) return null;
+                        int n = rd.GetAwaiter().GetResult();
+                        if (n <= 0) break;
+                        ms.Write(buf, 0, n);
+                    }
+                    byte[] raw = ms.ToArray();
+                    int end = IndexOf(raw, "\r\n\r\n");
+                    if (end < 0) return null;
+                    string headStr = Encoding.ASCII.GetString(raw, 0, end);
+                    var lines = headStr.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                    var status = lines[0].Split(new[] { ' ' }, 3);
+                    int code;
+                    if (status.Length < 2 || !int.TryParse(status[1], out code)) return null;
+                    bool chunked = false;
+                    foreach (var l in lines)
+                        if (l.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) && l.ToLowerInvariant().Contains("chunked")) chunked = true;
+                    byte[] bodyBytes = new byte[raw.Length - end - 4];
+                    Array.Copy(raw, end + 4, bodyBytes, 0, bodyBytes.Length);
+                    if (chunked) bodyBytes = DecodeChunked(bodyBytes);
+                    var resp = new HttpResponseMessage((HttpStatusCode)code) { Content = new ByteArrayContent(bodyBytes) };
+                    for (int i = 1; i < lines.Length; i++)
+                    {
+                        int c = lines[i].IndexOf(':');
+                        if (c <= 0) continue;
+                        string key = lines[i].Substring(0, c).Trim();
+                        string val = lines[i].Substring(c + 1).Trim();
+                        if (key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
+                            key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                            key.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                        bool isContent = key.StartsWith("Content-", StringComparison.OrdinalIgnoreCase);
+                        try
+                        {
+                            if (isContent) resp.Content.Headers.TryAddWithoutValidation(key, val);
+                            else resp.Headers.TryAddWithoutValidation(key, val);
+                        }
+                        catch { }
+                    }
+                    return resp;
+                }
+            }
+        }
 
         // Reuse connections: new handler/client per request meant a fresh TLS handshake every time.
         private static HttpClient GetClient(string key, string hostHeader, string host)
@@ -171,131 +474,172 @@ namespace GhProxyClient
             });
         }
 
-        private static FetchResult RaceFetch(List<Tuple<string,string>> candidates, string method, string host, Dictionary<string,string> headers, byte[] body)
+        private static HttpRequestMessage BuildRequest(string url, string hostHeader, string method, Dictionary<string,string> headers, byte[] body)
+        {
+            var rq = new HttpRequestMessage(new HttpMethod(method), url);
+            if (body != null && body.Length > 0) rq.Content = new ByteArrayContent(body);
+            foreach (var kv in headers)
+            {
+                if (kv.Key.Equals("Host", StringComparison.OrdinalIgnoreCase)) continue;
+                if (kv.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                if (kv.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                if (kv.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    bool isContentHeader = kv.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)
+                        || kv.Key.Equals("Content-Encoding", StringComparison.OrdinalIgnoreCase)
+                        || kv.Key.Equals("Content-Language", StringComparison.OrdinalIgnoreCase)
+                        || kv.Key.Equals("Content-Disposition", StringComparison.OrdinalIgnoreCase)
+                        || kv.Key.Equals("Content-Location", StringComparison.OrdinalIgnoreCase);
+                    if (isContentHeader) { if (rq.Content != null) rq.Content.Headers.TryAddWithoutValidation(kv.Key, kv.Value); }
+                    else rq.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
+                }
+                catch { }
+            }
+            try { rq.Headers.Host = hostHeader; } catch { }
+            return rq;
+        }
+
+        private static FetchResult ConcurrentFetch(List<Tuple<string,string>> candidates, string method, string host, Dictionary<string,string> headers, byte[] body, bool htmlRank)
         {
             var fr = new FetchResult();
-            var tasks = new List<Task<Tuple<HttpResponseMessage,string>>>();
-            var links = new List<Tuple<Task<Tuple<HttpResponseMessage,string>>, CancellationTokenSource>>();
+            if (candidates.Count == 0) return fr;
+            var pending = new List<Task<Tuple<HttpResponseMessage,string>>>(candidates.Count);
+            var links = new List<Tuple<Task<Tuple<HttpResponseMessage,string>>, CancellationTokenSource>>(candidates.Count);
+            var usedIps = new System.Collections.Concurrent.ConcurrentDictionary<string,string>(StringComparer.OrdinalIgnoreCase);
             foreach (var c in candidates)
             {
-                string url = c.Item1; string hostHeader = c.Item2;
+                string url = c.Item1, hostHeader = c.Item2;
                 var cts = new CancellationTokenSource();
                 var token = cts.Token;
-                Task<Tuple<HttpResponseMessage,string>> task = Task.Run(() =>
+                var task = Task.Run(() =>
                 {
                     bool direct = hostHeader == host;
-                    // one pool per mirror authority, shared across target host names
-                    string key = direct ? hostHeader + "|" + (ChainEnabled() ? ChainLabel() : "") : new Uri(url).Authority;
-                    var h = GetClient(key, hostHeader, host);
-                    // one retry: the only HTML-capable mirror is flaky and often drops the first attempt
-                    for (int attempt = 0; ; attempt++)
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    try
                     {
-                        var rq = new HttpRequestMessage(new HttpMethod(method), url);
-                        if (body != null && body.Length > 0) rq.Content = new ByteArrayContent(body);
-                        foreach (var kv in headers)
+                        HttpResponseMessage rs;
+                        string usedIp = "";
+                        string bindIp = (!direct && CfIpProvider.IsCandidateHost(hostHeader)) ? CfIpProvider.PickIp(hostHeader) : null;
+                        if (bindIp != null)
                         {
-                            if (kv.Key.Equals("Host", StringComparison.OrdinalIgnoreCase)) continue;
-                            if (kv.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
-                            if (kv.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
-                            if (kv.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
-                            try
+                            // try preferred CF IP, then one alternative if it fails, then fall back to normal DNS
+                            rs = FetchViaIp(url, hostHeader, bindIp, method, headers, body, token);
+                            if (rs != null) usedIp = bindIp;
+                            if (rs == null)
                             {
-                                bool isContentHeader = kv.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)
-                                    || kv.Key.Equals("Content-Encoding", StringComparison.OrdinalIgnoreCase)
-                                    || kv.Key.Equals("Content-Language", StringComparison.OrdinalIgnoreCase)
-                                    || kv.Key.Equals("Content-Disposition", StringComparison.OrdinalIgnoreCase)
-                                    || kv.Key.Equals("Content-Location", StringComparison.OrdinalIgnoreCase);
-                                if (isContentHeader)
-                                {
-                                    if (rq.Content != null) rq.Content.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
-                                }
-                                else rq.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
+                                string alt = CfIpProvider.NextIp(hostHeader, bindIp);
+                                if (alt != null) { rs = FetchViaIp(url, hostHeader, alt, method, headers, body, token); if (rs != null) usedIp = alt; }
                             }
-                            catch { }
+                            if (!string.IsNullOrEmpty(usedIp)) usedIps[hostHeader] = usedIp;
+                            if (rs == null)
+                            {
+                                string key = new Uri(url).Authority + "|dns|" + CfIpProvider.Generation;
+                                var hd = GetClient(key, hostHeader, host);
+                                var rq = BuildRequest(url, hostHeader, method, headers, body);
+                                var send = hd.SendAsync(rq, HttpCompletionOption.ResponseHeadersRead, token);
+                                if (Task.WhenAny(send, Task.Delay(MirrorHeaderTimeout, token)).GetAwaiter().GetResult() != send)
+                                {
+                                    Mirrors.AddError(hostHeader);
+                                    Mirrors.Record(hostHeader, MirrorHeaderTimeout, htmlRank);
+                                    try { rq.Dispose(); } catch { }
+                                    return Tuple.Create((HttpResponseMessage)null, hostHeader);
+                                }
+                                rs = send.GetAwaiter().GetResult();
+                            }
                         }
-                        try { rq.Headers.Host = hostHeader; } catch { }
-                        try
+                        else
                         {
+                            string key = direct ? hostHeader + "|" + (ChainEnabled() ? ChainLabel() : "") : new Uri(url).Authority + "|" + CfIpProvider.Generation;
+                            var h = GetClient(key, hostHeader, host);
+                            var rq = BuildRequest(url, hostHeader, method, headers, body);
                             var send = h.SendAsync(rq, HttpCompletionOption.ResponseHeadersRead, token);
-                            // only the response headers race; once headers arrive the body stream stays alive
-                            var first = Task.WhenAny(send, Task.Delay(8000)).GetAwaiter().GetResult();
+                            var first = Task.WhenAny(send, Task.Delay(MirrorHeaderTimeout, token)).GetAwaiter().GetResult();
                             if (first != send)
                             {
-                                cts.Cancel();
-                                throw new TimeoutException("mirror response headers timeout");
+                                Mirrors.AddError(hostHeader);
+                                Mirrors.Record(hostHeader, MirrorHeaderTimeout, htmlRank);
+                                try { rq.Dispose(); } catch { }
+                                return Tuple.Create((HttpResponseMessage)null, hostHeader);
                             }
-                            var rs = send.GetAwaiter().GetResult();
-                            if (method == "GET" && attempt == 0 && (int)rs.StatusCode >= 400 && (int)rs.StatusCode != 404)
-                            {
-                                try { rs.Dispose(); } catch { }
-                                if (token.WaitHandle.WaitOne(250)) throw new OperationCanceledException(token);
-                                continue;
-                            }
-                            return Tuple.Create(rs, hostHeader);
+                            rs = send.GetAwaiter().GetResult();
                         }
-                        catch
+                        // cap stall on body while keeping streaming downloads alive (5s per read)
+                        byte[] bodyBytes;
+                        using (var src = rs.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
+                        using (var ms = new MemoryStream())
                         {
-                            if (token.IsCancellationRequested) throw new OperationCanceledException(token);
-                            if (attempt >= 1 || method != "GET") throw;
-                            if (token.WaitHandle.WaitOne(250)) throw new OperationCanceledException(token);
+                            var buf = new byte[65536];
+                            bool stalled = false;
+                            while (true)
+                            {
+                                var rd = src.ReadAsync(buf, 0, buf.Length);
+                                if (Task.WhenAny(rd, Task.Delay(BodyTimeout, token)).GetAwaiter().GetResult() != rd)
+                                {
+                                    stalled = true;
+                                    break;
+                                }
+                                int got = rd.GetAwaiter().GetResult();
+                                if (got <= 0) break;
+                                ms.Write(buf, 0, got);
+                            }
+                            if (stalled)
+                            {
+                                Mirrors.AddError(hostHeader);
+                                Mirrors.Record(hostHeader, BodyTimeout, htmlRank);
+                                try { rs.Dispose(); } catch { }
+                                return Tuple.Create((HttpResponseMessage)null, hostHeader);
+                            }
+                            bodyBytes = ms.ToArray();
                         }
+                        var buffered = new HttpResponseMessage(rs.StatusCode) { ReasonPhrase = rs.ReasonPhrase, Content = new ByteArrayContent(bodyBytes) };
+                        foreach (var rh in rs.Headers) { try { buffered.Headers.TryAddWithoutValidation(rh.Key, rh.Value); } catch { } }
+                        foreach (var ch in rs.Content.Headers) { try { buffered.Content.Headers.TryAddWithoutValidation(ch.Key, ch.Value); } catch { } }
+                        try { rs.Dispose(); } catch { }
+                        sw.Stop();
+                        int code = (int)buffered.StatusCode;
+                        bool ok = code < 400 && (code < 300 || (buffered.Headers.Location != null && !buffered.Headers.Location.IsAbsoluteUri));
+                        bool fromGithub = buffered.Headers.Contains("x-github-request-id");
+                        if (!ok)
+                        {
+                            Mirrors.AddError(hostHeader);
+                            if (code == 404) fr.Fallback404Mirrors.Add(hostHeader);
+                            if (((method != "GET" && method != "HEAD") || fromGithub) && code >= 400)
+                            {
+                                if (code == 404 && fr.Fallback404Resp == null) { fr.Fallback404Resp = buffered; fr.Fallback404Mirror = hostHeader; }
+                                else if (code != 404 && fr.FallbackResp == null) { fr.FallbackResp = buffered; fr.FallbackMirror = hostHeader; }
+                                else try { buffered.Dispose(); } catch { }
+                            }
+                            else try { buffered.Dispose(); } catch { }
+                            Mirrors.Record(hostHeader, fromGithub ? sw.Elapsed.TotalMilliseconds : MirrorHeaderTimeout, htmlRank);
+                            return Tuple.Create((HttpResponseMessage)null, hostHeader);
+                        }
+                        Mirrors.Record(hostHeader, sw.Elapsed.TotalMilliseconds, htmlRank);
+                        return Tuple.Create(buffered, hostHeader);
+                    }
+                    catch
+                    {
+                        Mirrors.AddError(hostHeader);
+                        Mirrors.Record(hostHeader, MirrorHeaderTimeout, htmlRank);
+                        return Tuple.Create((HttpResponseMessage)null, hostHeader);
                     }
                 });
-                tasks.Add(task);
+                pending.Add(task);
                 links.Add(Tuple.Create(task, cts));
             }
-            var pending = new List<Task<Tuple<HttpResponseMessage,string>>>(tasks);
             while (pending.Count > 0 && fr.Resp == null)
             {
                 var finished = Task.WhenAny(pending.ToArray()).GetAwaiter().GetResult();
                 pending.Remove(finished);
-                try
+                Tuple<HttpResponseMessage,string> r;
+                try { r = finished.GetAwaiter().GetResult(); } catch { r = Tuple.Create((HttpResponseMessage)null, ""); }
+                if (r.Item1 != null)
                 {
-                    var r = finished.GetAwaiter().GetResult();
-                    bool ok = r.Item1 != null && (int)r.Item1.StatusCode < 400;
-                    if (ok && (int)r.Item1.StatusCode >= 300)
-                    {
-                        // ignore mirror's own cross-domain redirects (e.g. tvv.tw -> ghproxy.icu)
-                        var loc = r.Item1.Headers.Location;
-                        if (loc != null)
-                        {
-                            string lh = loc.IsAbsoluteUri ? loc.Host : "";
-                            if (lh != host) ok = false;
-                        }
-                    }
-                    if (ok)
-                    {
-                        if (fr.FallbackResp != null) { try { fr.FallbackResp.Dispose(); } catch { } fr.FallbackResp = null; }
-                        fr.Resp = r.Item1; fr.Mirror = r.Item2;
-                        // cancel only the losing mirrors; cancelling the winner aborts its response body
-                        foreach (var l in links) if (l.Item1 != finished) { try { l.Item2.Cancel(); } catch { } }
-                    }
-                    else if (r.Item1 != null && fr.FallbackResp == null &&
-                             ((method != "GET" && method != "HEAD") || r.Item1.Headers.Contains("x-github-request-id")))
-                    {
-                        // keep a real GitHub 4xx (not a mirror's own error page) in case no mirror succeeds
-                        fr.FallbackResp = r.Item1; fr.FallbackMirror = r.Item2;
-                        if ((method == "GET" || method == "HEAD") && (int)r.Item1.StatusCode == 404 && r.Item1.Headers.Contains("x-github-request-id"))
-                        {
-                            // confirmed GitHub 404: no other mirror will return content, stop waiting
-                            foreach (var l in links) if (l.Item1 != finished) { try { l.Item2.Cancel(); } catch { } }
-                            break;
-                        }
-                    }
-                    else
-                    {
-                        try { r.Item1.Dispose(); } catch { }
-                    }
+                    fr.Resp = r.Item1; fr.Mirror = usedIps.ContainsKey(r.Item2) && !string.IsNullOrEmpty(usedIps[r.Item2]) ? r.Item2 + "@" + usedIps[r.Item2] : r.Item2;
+                    // cancel only the losing mirrors, never the winning response stream
+                    foreach (var l in links) if (l.Item1 != finished) { try { l.Item2.Cancel(); } catch { } }
+                    break;
                 }
-                catch (Exception ex)
-                {
-                    // mirror failures are expected; keep quiet
-                }
-            }
-            // dispose late/losing responses so their connections return to the pool
-            foreach (var t in pending)
-            {
-                t.ContinueWith(done => { try { done.Result.Item1.Dispose(); } catch { } }, TaskContinuationOptions.OnlyOnRanToCompletion);
             }
             return fr;
         }
@@ -494,6 +838,30 @@ namespace GhProxyClient
             finally { Interlocked.Decrement(ref _active); try { client.Close(); } catch { } }
         }
 
+        private static List<string> ToHosts(List<int> indices)
+        {
+            var hs = new List<string>();
+            foreach (int i in indices)
+            {
+                if (Mirrors.List[i] == "jsdelivr") continue;
+                Uri u;
+                if (Uri.TryCreate(Mirrors.List[i], UriKind.Absolute, out u)) hs.Add(u.Host);
+            }
+            return hs;
+        }
+
+        private static int IndexOfHost(List<int> indices, string host)
+        {
+            for (int j = 0; j < indices.Count; j++)
+            {
+                if (Mirrors.List[indices[j]] == "jsdelivr") continue;
+                Uri u;
+                if (Uri.TryCreate(Mirrors.List[indices[j]], UriKind.Absolute, out u) &&
+                    u.Host.Equals(host, StringComparison.OrdinalIgnoreCase)) return indices[j];
+            }
+            return -1;
+        }
+
         private static void HandleHttpOverSsl(SslStream ssl, string host)
         {
             // read one request
@@ -563,78 +931,59 @@ namespace GhProxyClient
                 !path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) &&
                 !path.StartsWith("/raw/", StringComparison.OrdinalIgnoreCase) &&
                 path.IndexOf(".git/", StringComparison.OrdinalIgnoreCase) < 0;
-            var htmlOrder = new List<int>();
+            // HTML pages and githubassets CDN both need mirrors that serve real GitHub content
+            bool knownOnly = htmlPage || host == "github.githubassets.com" ||
+                (host == "github.com" && method == "GET" && path.Split('/').Length <= 3 &&
+                 !path.EndsWith(".git", StringComparison.OrdinalIgnoreCase));
+            var mirrorIndices = new List<int>();
             for (int i = 0; i < Mirrors.List.Length; i++)
             {
                 Uri mu;
-                if (Uri.TryCreate(Mirrors.List[i], UriKind.Absolute, out mu) && Mirrors.HtmlHosts.Contains(mu.Host))
-                    htmlOrder.Add(i);
+                if (!knownOnly || (Uri.TryCreate(Mirrors.List[i], UriKind.Absolute, out mu) && Mirrors.HtmlHosts.Contains(mu.Host)))
+                    mirrorIndices.Add(i);
             }
-            int sticky = -1;
-            lock (Settings.Sticky) Settings.Sticky.TryGetValue(host, out sticky);
-            if (htmlPage && htmlOrder.Count > 0)
+            var orderedHosts = Mirrors.Ordered(ToHosts(mirrorIndices), htmlPage);
+            var orderedCandidates = new List<Tuple<string,string>>();
+            foreach (var mh in orderedHosts)
             {
-                int pos = htmlOrder.IndexOf(sticky);
-                if (pos > 0)
-                {
-                    int prev = htmlOrder[pos]; htmlOrder.RemoveAt(pos); htmlOrder.Insert(0, prev);
-                }
-            }
-            var candidates = new List<Tuple<string,string>>();
-            for (int i = 0; i < (htmlPage ? htmlOrder.Count : Mirrors.List.Length); i++)
-            {
-                int mi = htmlPage ? htmlOrder[i] : i;
+                int mi = IndexOfHost(mirrorIndices, mh);
                 var rrw = Rewrite(host, path, query, mi);
                 string uh = rrw.Item1;
-                string up = rrw.Item2;
-                // keep hostname in URL so TLS SNI matches Host (IP pinning breaks GitHub CSRF)
-                string ch = uh;
-                string url = "https://" + ch + up;
-                if (!candidates.Exists(t => t.Item1 == url)) candidates.Add(Tuple.Create(url, uh));
+                string url = "https://" + uh + rrw.Item2;
+                if (!orderedCandidates.Exists(t => t.Item1 == url)) orderedCandidates.Add(Tuple.Create(url, uh));
             }
-            // (candidates count debug removed)
+            // jsdelivr is an internal route for raw files, always last
+            if (!htmlPage && host == "raw.githubusercontent.com" &&
+                !orderedCandidates.Exists(t => t.Item1 == "https://cdn.jsdelivr.net/gh/" + path.TrimStart('/') + (string.IsNullOrEmpty(query) ? "" : "?" + query)))
+            {
+                var rrw = Rewrite(host, path, query, Array.IndexOf(Mirrors.List, "jsdelivr"));
+                if (rrw.Item1 == "cdn.jsdelivr.net")
+                {
+                    string url = "https://" + rrw.Item1 + rrw.Item2;
+                    if (!orderedCandidates.Exists(t => t.Item1 == url)) orderedCandidates.Add(Tuple.Create(url, rrw.Item1));
+                }
+            }
             try
             {
-                if (candidates.Count > 0 && candidates[0].Item2 == host)
+                if (orderedCandidates.Count > 0 && orderedCandidates[0].Item2 == host)
                 {
                     byte[] rawResp;
                     if (!TryRawFetch(method, host, path, query, headers, body, out rawResp)) throw new Exception("direct fetch failed");
                     ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
                     return;
                 }
-                FetchResult fr = null;
-                if (sticky >= 0 && sticky < Mirrors.List.Length)
-                {
-                    string sh = new Uri(Mirrors.List[sticky]).Host;
-                    var pref = candidates.FindAll(c => c.Item2 == sh);
-                    if (pref.Count > 0) fr = RaceFetch(pref, method, host, headers, body);
-                }
-                if (fr == null || fr.Resp == null)
-                {
-                    var fr2 = RaceFetch(candidates, method, host, headers, body);
-                    if (fr2.Resp != null || fr == null) fr = fr2;
-                }
+                // race top candidates concurrently: fastest healthy mirror wins
+                int firstBatch = Math.Min(8, orderedCandidates.Count);
+                var fr = ConcurrentFetch(orderedCandidates.GetRange(0, firstBatch), method, host, headers, body, knownOnly);
                 HttpResponseMessage resp = fr.Resp;
                 string chosenMirror = fr.Mirror;
                 if (resp == null && fr.FallbackResp != null)
                 {
                     resp = fr.FallbackResp; chosenMirror = fr.FallbackMirror + " [4xx]";
                 }
-                if (resp != null)
+                else if (resp == null && fr.Fallback404Resp != null && fr.Fallback404Mirrors.Count >= 2)
                 {
-                    int ci = -1;
-                    for (int i = 0; i < Mirrors.List.Length; i++) { try { if (new Uri(Mirrors.List[i]).Host == chosenMirror) { ci = i; break; } } catch { } }
-                    bool changed = false;
-                    lock (Settings.Sticky)
-                    {
-                        int old;
-                        if (ci >= 0)
-                        {
-                            if (!Settings.Sticky.TryGetValue(host, out old) || old != ci) { Settings.Sticky[host] = ci; changed = true; }
-                        }
-                        else if (Settings.Sticky.Remove(host)) changed = true;
-                    }
-                    if (changed) { try { Settings.Save(); } catch { } }
+                    resp = fr.Fallback404Resp; chosenMirror = fr.Fallback404Mirror + " [404x" + fr.Fallback404Mirrors.Count + "]";
                 }
                 if (resp == null)
                 {
@@ -642,29 +991,10 @@ namespace GhProxyClient
                     byte[] rawResp;
                     if (TryRawFetch(method, host, path, query, headers, body, out rawResp))
                     {
-                        string firstLine = Encoding.ASCII.GetString(rawResp, 0, Math.Min(rawResp.Length, 24));
-                        if ((method == "GET" || method == "HEAD") && path != "/404" &&
-                            (firstLine.StartsWith("HTTP/1.1 404") || firstLine.StartsWith("HTTP/1.0 404")))
-                        {
-                            var redirRaw = "HTTP/1.1 302 Found\r\nLocation: https://github.com/404\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                            var rbRaw = Encoding.ASCII.GetBytes(redirRaw);
-                            ssl.Write(rbRaw, 0, rbRaw.Length); ssl.Flush();
-                            if (_log != null) _log.Write("302 " + method + " " + host + path + "  (404 -> /404 direct fallback)");
-                            return;
-                        }
                         ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
                         return;
                     }
                     throw new Exception("all mirrors failed: " + host + path);
-                }
-                if ((int)resp.StatusCode == 404 && path != "/404")
-                {
-                    try { resp.Dispose(); } catch { }
-                    var redir = "HTTP/1.1 302 Found\r\nLocation: https://github.com/404\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    var rb = Encoding.ASCII.GetBytes(redir);
-                    ssl.Write(rb, 0, rb.Length); ssl.Flush();
-                    if (_log != null) _log.Write("302 " + method + " " + host + path + "  (404 -> /404 via " + chosenMirror + ")");
-                    return;
                 }
                 if (_log != null) _log.Write((int)resp.StatusCode + " " + method + " " + host + path + "  (via " + chosenMirror + (chosenMirror == host && ChainEnabled() ? " + chain " + ChainLabel() : "") + ")");
                 bool chunked = false;
@@ -770,19 +1100,25 @@ namespace GhProxyClient
                 }
                 catch { }
                 var isIo = ex is System.IO.IOException || ex is System.Net.Sockets.SocketException;
-                if (!isIo && _log != null) _log.Write("请求失败: " + ex.Message);
+                if (!isIo && _log != null) _log.Write("请求失败: " + ex.GetType().Name + " " + ex.Message);
             }
         }
 
         private static bool TryRawFetch(string method, string host, string path, string query, Dictionary<string, string> headers, byte[] body, out byte[] response)
         {
+            return TryRawFetchEx(method, host, path, query, headers, body, null, false, out response);
+        }
+
+        // If bindIp is set, connect to that IP while keeping SNI/Host = host (only for CF mirrors).
+        private static bool TryRawFetchEx(string method, string host, string path, string query, Dictionary<string, string> headers, byte[] body, string bindIp, bool preferDirect, out byte[] response)
+        {
             response = null;
             try
             {
-                using (var tcp = ConnectTcp(host, 443, ChainEnabled()))
+                using (var tcp = bindIp != null ? ConnectIp(bindIp, 443) : ConnectTcp(host, 443, !preferDirect && ChainEnabled()))
                 {
                     if (tcp == null) return false;
-                    tcp.ReceiveTimeout = 30000; tcp.SendTimeout = 15000;
+                    tcp.ReceiveTimeout = 10000; tcp.SendTimeout = 5000;
                     var ns = tcp.GetStream();
                     var ssl = new SslStream(ns, false, (a, b, ch, e) => true);
                     ssl.AuthenticateAsClient(host, null, SslProtocols.Tls12, false);
@@ -847,7 +1183,8 @@ namespace GhProxyClient
                     if (_log != null)
                     {
                         string st = statusLine.Replace("HTTP/1.1 ", "").Replace("HTTP/1.0 ", "");
-                        _log.Write(st + " " + method + " " + host + path + "  (via " + host + (ChainEnabled() ? " + chain " + ChainLabel() : "") + ")");
+                        _log.Write(st + " " + method + " " + host + path + "  (via " + host +
+                            (bindIp != null ? "@" + bindIp : (ChainEnabled() ? " + chain " + ChainLabel() : "")) + ")");
                     }
                     return true;
                 }
@@ -855,7 +1192,7 @@ namespace GhProxyClient
             catch { return false; }
         }
 
-        private static byte[] DecodeChunked(byte[] data)
+        internal static byte[] DecodeChunked(byte[] data)
         {
             var ms = new MemoryStream();
             int i = 0;
@@ -1022,7 +1359,7 @@ namespace GhProxyClient
                 }
                 using (var http = new HttpClient(ph))
                 {
-                    http.Timeout = TimeSpan.FromSeconds(10);
+                    http.Timeout = TimeSpan.FromSeconds(5);
                     var req = new HttpRequestMessage(new HttpMethod(method), upstreamUrl);
                     foreach (var kv in headers)
                     {
@@ -1081,6 +1418,19 @@ namespace GhProxyClient
             var p = ChainWebProxy();
             if (p == null) return "";
             return p.Address.Host + ":" + p.Address.Port;
+        }
+
+        // outbound connection used only to fetch the CF IP list itself (never goes through mirrors)
+        internal static TcpClient ConnectExternal(string host, int port)
+        {
+            return ConnectTcp(host, port, ChainEnabled());
+        }
+
+        private static TcpClient ConnectIp(string ip, int port)
+        {
+            var tcp = new TcpClient();
+            tcp.Connect(ip, port);
+            return tcp;
         }
 
         private static TcpClient ConnectTcp(string host, int port, bool useChain)
@@ -1238,7 +1588,7 @@ namespace GhProxyClient
             return IndexOf(data, needle) >= 0;
         }
 
-        private static int IndexOf(byte[] data, string needle)
+        internal static int IndexOf(byte[] data, string needle)
         {
             if (data == null || data.Length == 0) return -1;
             byte[] n = Encoding.ASCII.GetBytes(needle);
@@ -1274,6 +1624,7 @@ namespace GhProxyClient
         private Panel _bottom;
         private Label _stats;
         private Button _themeBtn;
+        private Button _clearLogBtn;
         private Panel _logWrap;
         private Panel _chainWrap;
         private Panel _portWrap;
@@ -1286,11 +1637,13 @@ namespace GhProxyClient
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             MinimizeBox = true;
-            Width = 760; Height = 520;
+            Width = 860; Height = 520;
             AutoScaleMode = AutoScaleMode.None;
             Font = new System.Drawing.Font("Microsoft YaHei UI", 9F);
             Settings.Load();
             ProxyEngine.Log = logger;
+            CfIpProvider.Refresh();
+            CfIpProvider.StartBackgroundRefresh();
             DetectHtmlMirrors();
 
             var top = new Panel { Dock = DockStyle.Top, Height = 46 };
@@ -1341,13 +1694,28 @@ namespace GhProxyClient
             };
             themeBtn.FlatAppearance.BorderSize = 0;
             themeBtn.Click += (s, e) => { Settings.Dark = !Settings.Dark; Settings.Save(); ApplyTheme(); };
+            var clearLogBtn = new NoFocusButton
+            {
+                Text = "清理", TabStop = false, FlatStyle = FlatStyle.Flat,
+                Font = new System.Drawing.Font("Microsoft YaHei UI", 8.5F),
+                AutoSize = false, Padding = Padding.Empty,
+                TextAlign = System.Drawing.ContentAlignment.MiddleCenter
+            };
+            clearLogBtn.FlatAppearance.BorderSize = 0;
+            clearLogBtn.Click += (s, e) =>
+            {
+                log.Clear();
+                try { System.IO.File.WriteAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "run.log"), ""); } catch { }
+            };
             bottom.Controls.Add(stats);
             bottom.Controls.Add(themeBtn);
-            _bottom = bottom; _stats = stats; _themeBtn = themeBtn;
+            bottom.Controls.Add(clearLogBtn);
+            _bottom = bottom; _stats = stats; _themeBtn = themeBtn; _clearLogBtn = clearLogBtn;
             Action layoutBottom = () =>
             {
                 themeBtn.SetBounds(12, 1, 26, bottom.ClientSize.Height - 2);
-                stats.SetBounds(42, 0, Math.Max(0, bottom.ClientSize.Width - 42), bottom.ClientSize.Height);
+                clearLogBtn.SetBounds(42, 1, 48, bottom.ClientSize.Height - 2);
+                stats.SetBounds(94, 0, Math.Max(0, bottom.ClientSize.Width - 94), bottom.ClientSize.Height);
             };
             bottom.Resize += (s, e) => layoutBottom();
             layoutBottom();
@@ -1408,6 +1776,27 @@ namespace GhProxyClient
                 if (!int.TryParse((port.Text ?? "").Trim(), out p)) p = Settings.Port;
                 return "http://127.0.0.1:" + p;
             };
+            var miSysProxy = new ToolStripMenuItem("系统代理") { CheckOnClick = true };
+            Func<bool> sysProxyOn = () =>
+            {
+                try
+                {
+                    using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+                    {
+                        int pp;
+                        if (!int.TryParse((port.Text ?? "").Trim(), out pp)) pp = Settings.Port;
+                        return k != null && Convert.ToInt32(k.GetValue("ProxyEnable", 0)) == 1 &&
+                            string.Equals((k.GetValue("ProxyServer") ?? "").ToString().Trim(),
+                                "127.0.0.1:" + pp, StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+                catch { return false; }
+            };
+            miSysProxy.Click += (s, e) =>
+            {
+                if (miSysProxy.Checked) Start();
+                SetSystemProxy(miSysProxy.Checked);
+            };
             var miGitProxy = new ToolStripMenuItem("git代理") { CheckOnClick = true };
             Action refreshGitProxy = () =>
             {
@@ -1433,9 +1822,6 @@ namespace GhProxyClient
                     logger.Write("git 代理设置已删除");
                 }
             };
-            menu.Opening += (s, e) => { refreshStartup(); refreshGitProxy(); };
-            refreshStartup();
-            refreshGitProxy();
             var miExit = new ToolStripMenuItem("退出");
             miExit.Click += (s, e) =>
             {
@@ -1443,8 +1829,12 @@ namespace GhProxyClient
                 if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
                 Close();
             };
+            Action refreshSysProxy = () => miSysProxy.Checked = sysProxyOn();
+            menu.Opening += (s, e) => { refreshStartup(); refreshSysProxy(); refreshGitProxy(); };
+            refreshSysProxy();
             menu.Items.Add(miShow);
             menu.Items.Add(miStartup);
+            menu.Items.Add(miSysProxy);
             menu.Items.Add(miGitProxy);
             menu.Items.Add(miExit);
             _tray = new NotifyIcon { Icon = Icon ?? appIcon, Text = "GitHub Proxy Client", ContextMenuStrip = menu, Visible = true };
@@ -1573,6 +1963,13 @@ namespace GhProxyClient
             _themeBtn.FlatAppearance.MouseOverBackColor = bg;
             _themeBtn.FlatAppearance.MouseDownBackColor = bg;
             _themeBtn.Text = d ? "☀" : "☾";
+            _clearLogBtn.FlatStyle = FlatStyle.Flat;
+            _clearLogBtn.BackColor = bg;
+            _clearLogBtn.ForeColor = fg;
+            _clearLogBtn.FlatAppearance.BorderSize = 0;
+            _clearLogBtn.FlatAppearance.BorderColor = bg;
+            _clearLogBtn.FlatAppearance.MouseOverBackColor = bg;
+            _clearLogBtn.FlatAppearance.MouseDownBackColor = bg;
             ApplyDarkChrome(Handle, log, d);
             Invalidate(true);
         }
@@ -1607,7 +2004,8 @@ namespace GhProxyClient
                 var m = snapshot[i];
                 if (m == "jsdelivr") return;
                 Uri mu;
-                if (Uri.TryCreate(m, UriKind.Absolute, out mu) && ProbeHtmlWithRetry(m)) hosts.Add(mu.Host);
+                if (!Uri.TryCreate(m, UriKind.Absolute, out mu)) return;
+                if (ProbeHtmlWithRetry(m)) hosts.Add(mu.Host);
             });
             Mirrors.HtmlHosts = new HashSet<string>(hosts, StringComparer.OrdinalIgnoreCase);
             if (ProxyEngine.Log != null) ProxyEngine.Log.Write("HTML 探测完成，支持完整网页 " + Mirrors.HtmlHosts.Count + " 个: " + string.Join(", ", Mirrors.HtmlHosts));
@@ -1626,6 +2024,25 @@ namespace GhProxyClient
             Uri mu;
             if (!Uri.TryCreate(mirror, UriKind.Absolute, out mu) || mu.Scheme != "https" && mu.Scheme != "http") return false;
             string baseUrl = mirror.EndsWith("/") ? mirror : mirror + "/";
+            string probeIp = CfIpProvider.IsCandidateHost(mu.Host) ? CfIpProvider.PickIp(mu.Host) : null;
+            if (probeIp != null)
+            {
+                var hdrs = new Dictionary<string,string>();
+                hdrs["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+                try
+                {
+                    var probe = ProxyEngine.FetchViaIpForProbe(baseUrl + "https://github.com/ifeng369/gh-proxy-client", mu.Host, probeIp, hdrs);
+                    if (probe != null)
+                    {
+                        bool ok = (int)probe.StatusCode == 200 && probe.Headers.Contains("x-github-request-id") &&
+                            probe.Content.Headers.ContentType != null && probe.Content.Headers.ContentType.MediaType == "text/html";
+                        try { probe.Dispose(); } catch { }
+                        if (ok) return true;
+                    }
+                    probeIp = null;
+                }
+                catch { probeIp = null; }
+            }
             var handler = new HttpClientHandler
             {
                 UseProxy = false, AllowAutoRedirect = false,
@@ -1657,78 +2074,168 @@ namespace GhProxyClient
             using (var g = CreateGraphics()) df = g.DpiX / 96f;
             var dlg = new Form
             {
-                Text = "代理列表（一行一个地址）",
-                Width = (int)Math.Round(480 * df), Height = (int)Math.Round(420 * df),
+                Text = "代理列表",
+                Width = (int)Math.Round(760 * df), Height = (int)Math.Round(440 * df),
                 AutoScaleMode = AutoScaleMode.None,
                 StartPosition = FormStartPosition.CenterParent,
                 MinimizeBox = false, MaximizeBox = false,
                 Font = Font, Icon = Icon
             };
-            var tb = new TextBox
+            var grid = new DataGridView
             {
-                Multiline = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill,
-                BorderStyle = BorderStyle.None,
-                Font = new Font("Consolas", 9),
-                Text = string.Join("\r\n", Array.FindAll(Mirrors.List, x => x != "jsdelivr"))
+                Dock = DockStyle.Fill, AllowUserToAddRows = false, AllowUserToDeleteRows = false,
+                AllowUserToResizeRows = false, RowHeadersVisible = false,
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                BackgroundColor = Color.White, BorderStyle = BorderStyle.None,
+                Font = new Font("Microsoft YaHei UI", 9F)
             };
-            var tbWrap = new Panel { Dock = DockStyle.Fill, Padding = new Padding(1), BackColor = Color.FromArgb(140, 140, 140) };
-            tbWrap.Controls.Add(tb);
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "rank", HeaderText = "#", Width = (int)Math.Round(40 * df), FillWeight = 6, ReadOnly = true });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "url", HeaderText = "代理地址", FillWeight = 34 });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "cfIp", HeaderText = "优选IP", FillWeight = 20, ReadOnly = true });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "latency", HeaderText = "延迟", FillWeight = 12, ReadOnly = true });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "htmlOk", HeaderText = "HTML 支持", FillWeight = 16, ReadOnly = true });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "errors", HeaderText = "错误数", FillWeight = 12, ReadOnly = true });
+            grid.RowTemplate.Height = (int)Math.Round(24 * df);
+            grid.CellFormatting += (s, e) =>
+            {
+                if (e.ColumnIndex == 2)
+                {
+                    e.CellStyle.ForeColor = e.Value is string && !string.IsNullOrEmpty((string)e.Value) ? Color.Green : Color.Gray;
+                }
+                else if (e.ColumnIndex == 3)
+                {
+                    double ms = e.Value is double ? (double)e.Value : 0;
+                    e.Value = ms > 0 ? Math.Round(ms).ToString("0") + " ms" : "-";
+                    e.CellStyle.ForeColor = ms > 0 ? (ms < 1000 ? Color.Green : ms < 3000 ? Color.DarkOrange : Color.Red) : Color.Gray;
+                }
+                else if (e.ColumnIndex == 4)
+                {
+                    bool ok = e.Value is bool && (bool)e.Value;
+                    e.Value = ok ? "是" : "否";
+                    e.CellStyle.ForeColor = ok ? Color.Green : Color.Gray;
+                }
+                else if (e.ColumnIndex == 5)
+                {
+                    int err = e.Value is int ? (int)e.Value : 0;
+                    e.CellStyle.ForeColor = err > 0 ? Color.Red : Color.Gray;
+                }
+            };
             int bw = (int)Math.Round(80 * df), bh = (int)Math.Round(26 * df), gap = (int)Math.Round(8 * df), pad = (int)Math.Round(10 * df);
             var panel = new Panel { Dock = DockStyle.Bottom, Height = (int)Math.Round(42 * df) };
-            var ok = new Button { Text = "保存", Width = bw, Height = bh, Top = (int)Math.Round(8 * df) };
+            var saveBtn = new Button { Text = "保存", Width = bw, Height = bh, Top = (int)Math.Round(8 * df) };
+            var probe = new Button { Text = "刷新探测", Width = (int)Math.Round(96 * df), Height = bh, Top = (int)Math.Round(8 * df) };
+            var add = new Button { Text = "添加", Width = bw, Height = bh, Top = (int)Math.Round(8 * df) };
+            var del = new Button { Text = "删除", Width = bw, Height = bh, Top = (int)Math.Round(8 * df) };
             var cancel = new Button { Text = "取消", Width = bw, Height = bh, Top = (int)Math.Round(8 * df) };
-            panel.Controls.Add(ok); panel.Controls.Add(cancel);
-            if (Settings.Dark)
+            panel.Controls.AddRange(new Control[] { saveBtn, probe, add, del, cancel });
+            bool dark = Settings.Dark;
+            if (dark)
             {
                 dlg.BackColor = panel.BackColor = Color.FromArgb(32, 32, 32);
-                tb.BackColor = Color.FromArgb(45, 45, 48); tb.ForeColor = Color.White;
-                foreach (var b in new[] { ok, cancel })
+                grid.BackgroundColor = Color.FromArgb(45, 45, 48);
+                grid.GridColor = Color.FromArgb(70, 70, 74);
+                grid.DefaultCellStyle.BackColor = Color.FromArgb(45, 45, 48);
+                grid.DefaultCellStyle.ForeColor = Color.White;
+                grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(70, 70, 74);
+                grid.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(55, 55, 58);
+                grid.ColumnHeadersDefaultCellStyle.ForeColor = Color.White;
+                grid.EnableHeadersVisualStyles = false;
+                foreach (var b in new[] { saveBtn, probe, add, del, cancel })
                 {
                     b.FlatStyle = FlatStyle.Flat; b.UseVisualStyleBackColor = false;
                     b.BackColor = Color.FromArgb(60, 60, 64); b.ForeColor = Color.White;
                     b.FlatAppearance.BorderColor = Color.FromArgb(95, 95, 100);
                 }
             }
-            panel.Resize += (s, e) =>
+            Action layoutButtons = () =>
             {
-                cancel.Left = panel.ClientSize.Width - cancel.Width - pad;
-                ok.Left = cancel.Left - ok.Width - gap;
+                int x = panel.ClientSize.Width - pad;
+                cancel.Left = x - cancel.Width; x -= cancel.Width + gap;
+                del.Left = x - del.Width; x -= del.Width + gap;
+                add.Left = x - add.Width; x -= add.Width + gap;
+                probe.Left = x - probe.Width; x -= probe.Width + gap;
+                saveBtn.Left = x - saveBtn.Width;
             };
-            dlg.Controls.Add(tbWrap);
+            panel.Resize += (s, e) => layoutButtons();
+            dlg.Controls.Add(grid);
             dlg.Controls.Add(panel);
+
+            Func<string, string> hostOf = u => { Uri mu; return Uri.TryCreate(u, UriKind.Absolute, out mu) ? mu.Host : ""; };
+            Action fill = () =>
+            {
+                var urls = new List<string>();
+                foreach (var m in Mirrors.List) if (m != "jsdelivr") urls.Add(m);
+                urls.Sort((a, b) =>
+                {
+                    int ea = Mirrors.Errors(hostOf(a)), eb = Mirrors.Errors(hostOf(b));
+                    return ea.CompareTo(eb);
+                });
+                grid.Rows.Clear();
+                for (int i = 0; i < urls.Count; i++)
+                {
+                    string u = urls[i];
+                    string host = hostOf(u);
+                    grid.Rows.Add((i + 1).ToString(), u, CfIpProvider.PickIp(host) ?? "", Mirrors.Latency(host, false), Mirrors.HtmlHosts.Contains(host), Mirrors.Errors(host));
+                }
+                if (grid.Rows.Count > 0) grid.FirstDisplayedScrollingRowIndex = 0;
+            };
+            fill();
+
             cancel.Click += (s, e) => dlg.Close();
-            ok.Click += (s, e) =>
+            add.Click += (s, e) =>
+            {
+                int r = grid.Rows.Add("", "", "", 0.0, false, 0);
+                grid.CurrentCell = grid.Rows[r].Cells[1];
+                grid.BeginEdit(true);
+            };
+            del.Click += (s, e) =>
+            {
+                if (grid.SelectedRows.Count > 0) grid.Rows.Remove(grid.SelectedRows[0]);
+            };
+            grid.KeyDown += (s, e) => { if (e.KeyCode == Keys.Delete && grid.CurrentRow != null) grid.Rows.Remove(grid.CurrentRow); };
+            probe.Click += (s, e) =>
+            {
+                probe.Enabled = saveBtn.Enabled = false;
+                probe.Text = "探测中...";
+                var bg = new System.ComponentModel.BackgroundWorker();
+                bg.DoWork += (s2, e2) => DetectHtmlMirrors();
+                bg.RunWorkerCompleted += (s2, e2) =>
+                {
+                    probe.Enabled = saveBtn.Enabled = true;
+                    probe.Text = "刷新探测";
+                    fill();
+                };
+                bg.RunWorkerAsync();
+            };
+            saveBtn.Click += (s, e) =>
             {
                 var list = new List<string>();
-                foreach (var raw in tb.Text.Replace("\r", "").Split('\n'))
+                foreach (DataGridViewRow row in grid.Rows)
                 {
-                    var v = raw.Trim();
-                    if (v.Length == 0) continue;
-                    if (v != "jsdelivr")
-                    {
-                        if (!v.Contains("://")) v = "https://" + v;
-                        if (!v.EndsWith("/")) v += "/";
-                    }
+                    var v = (row.Cells[1].Value ?? "").ToString().Trim();
+                    if (v.Length == 0 || v == "jsdelivr") continue;
+                    if (!v.Contains("://")) v = "https://" + v;
+                    if (!v.EndsWith("/")) v += "/";
                     list.Add(v);
                 }
                 if (list.Count == 0) { MessageBox.Show(dlg, "至少填写一个代理地址", "代理列表"); return; }
                 int shown = list.Count;
+                var prev = new HashSet<string>(Mirrors.List, StringComparer.OrdinalIgnoreCase);
+                int added = 0;
+                foreach (var m in list) if (!prev.Contains(m)) added++;
                 list.Add("jsdelivr");
                 Mirrors.List = list.ToArray();
-                lock (Settings.Sticky) Settings.Sticky.Clear();
-                DetectHtmlMirrors();
                 Settings.Save();
-                logger.Write("代理列表已更新，共 " + shown + " 个，支持完整网页 " + Mirrors.HtmlHosts.Count + " 个");
+                logger.Write("代理列表已更新，共 " + shown + " 个（新增 " + added + " 个），正在后台检测 HTML 支持");
                 dlg.Close();
+                System.Threading.Tasks.Task.Run(() => DetectHtmlMirrors());
             };
             dlg.Shown += (s, e) =>
             {
-                cancel.Left = panel.ClientSize.Width - cancel.Width - pad;
-                ok.Left = cancel.Left - ok.Width - gap;
-                tb.AppendText("\r\n");
-                tb.Select(tb.TextLength, 0);
-                tb.ScrollToCaret();
-                ApplyDarkChrome(dlg.Handle, tb, Settings.Dark);
+                grid.ColumnHeadersHeight += 5;
+                layoutButtons();
+                ApplyDarkChrome(dlg.Handle, grid, Settings.Dark);
             };
             dlg.ShowDialog(this);
         }
@@ -1797,7 +2304,6 @@ namespace GhProxyClient
                 Settings.ChainProxy = (chain.Text ?? "").Trim();
                 Settings.Save();
                 ProxyEngine.Start(p, 0, logger);
-                SetSystemProxy(true);
                 EnsureCaInstalled();
                 toggleBtn.Text = "关闭代理";
             }
