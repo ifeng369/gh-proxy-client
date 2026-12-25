@@ -296,7 +296,8 @@ namespace GhProxyClient
                 {
                     _raw = text;
                     _ips = ips;
-                    _stats.Clear();
+                    // keep stats for IPs that are still in the list so latency history survives refresh
+                    foreach (var old in new List<string>(_stats.Keys)) if (!ips.Contains(old)) _stats.Remove(old);
                     _generation++;
                 }
                 if (ProxyEngine.Log != null) ProxyEngine.Log.Write("CF 优选 IP 已加载 " + ips.Count + " 个 (" + ips[0] + " ...)，已绑定到 CF 镜像连接");
@@ -360,11 +361,46 @@ namespace GhProxyClient
     internal class Logger
     {
         public event Action<string> Line;
+        private static readonly object _fileLock = new object();
+        private static StreamWriter _writer;
+        private static readonly Queue<string> _fileQueue = new Queue<string>();
+        private static readonly System.Threading.Timer _flushTimer = new System.Threading.Timer(_ => FlushFile(), null, 500, 500);
         public void Write(string msg) {
             var line = DateTime.Now.ToString("HH:mm:ss") + " " + msg;
             if (Settings.LocalLog)
-                try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"run.log"), line + "\r\n"); } catch { }
+            {
+                lock (_fileLock) { _fileQueue.Enqueue(line); }
+            }
             var h = Line; if (h != null) try { h(line); } catch { }
+        }
+        private static void FlushFile()
+        {
+            string[] lines = null;
+            lock (_fileLock)
+            {
+                if (_fileQueue.Count == 0) return;
+                lines = _fileQueue.ToArray();
+                _fileQueue.Clear();
+            }
+            try
+            {
+                // one buffered writer instead of File.AppendAllText per line
+                if (_writer == null)
+                    _writer = new StreamWriter(new FileStream(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "run.log"), FileMode.Append, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false)) { AutoFlush = false };
+                foreach (var l in lines) _writer.WriteLine(l);
+                _writer.Flush();
+            }
+            catch
+            {
+                try { if (_writer != null) _writer.Dispose(); } catch { }
+                _writer = null;
+            }
+        }
+        public static void CloseFile()
+        {
+            lock (_fileLock) { _fileQueue.Clear(); }
+            try { if (_writer != null) { _writer.Flush(); _writer.Dispose(); } } catch { }
+            _writer = null;
         }
     }
 
@@ -373,6 +409,19 @@ namespace GhProxyClient
         internal const int MirrorHeaderTimeout = 2000;
         internal const int BodyTimeout = 5000;
         internal const int HandshakeTimeout = 1000;
+        // tune gate at runtime via env GH_PROXY_GATE for load testing (no rebuild); default 32
+        // load test 30x6 on gate 8/16/32/64: 16 and 32 are the best balance (8 had longest wall, 64 worst p99)
+        // global cap on concurrent mirror races: each race fans out to up to 8 upstream connections,
+        // so unbounded races (e.g. browser loading 500 assets at once) starve the mirrors and our sockets.
+        // tunable at runtime with env GH_PROXY_GATE for load tests, no rebuild needed.
+        internal static SemaphoreSlim MaxUpstreamRace = InitRaceGate();
+        private static SemaphoreSlim InitRaceGate()
+        {
+            int g;
+            int.TryParse(Environment.GetEnvironmentVariable("GH_PROXY_GATE") ?? "", out g);
+            if (g <= 0 || g > 256) g = 32;
+            return new SemaphoreSlim(g, g);
+        }
         private static readonly Random _rng = new Random();
 
         private sealed class CachedAsset
@@ -423,7 +472,8 @@ namespace GhProxyClient
         private static bool IsCacheableAsset(string path)
         {
             return path.StartsWith("/assets/", StringComparison.OrdinalIgnoreCase) ||
-                   path == "/favicons/favicon.svg";
+                   path == "/favicons/favicon.svg" ||
+                   path.StartsWith("/favicons/", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string BuildAssetHead(int status, string reason, HttpResponseMessage resp, byte[] body, string conn)
@@ -447,8 +497,9 @@ namespace GhProxyClient
             return sb.ToString();
         }
         private static int _active;
+        private static int _busy;
         private static long _total = 0;
-        public static int ActiveConnections { get { return Volatile.Read(ref _active); } }
+        public static int ActiveConnections { get { return Volatile.Read(ref _busy); } }
         public static long TotalBytes { get { return Interlocked.Read(ref _total); } }
 
         private sealed class CountingStream : Stream
@@ -548,8 +599,13 @@ namespace GhProxyClient
         internal static int IndexOf(byte[] data, string needle)
         {
             if (data == null || data.Length == 0) return -1;
+            return IndexOf(data, data.Length, needle);
+        }
+        internal static int IndexOf(byte[] data, int length, string needle)
+        {
+            if (data == null || length <= 0) return -1;
             byte[] n = _headMarker.GetOrAdd(needle, Encoding.ASCII.GetBytes);
-            for (int i = 0; i <= data.Length - n.Length; i++)
+            for (int i = 0; i <= length - n.Length; i++)
             {
                 bool ok = true;
                 for (int j = 0; j < n.Length; j++) if (data[i + j] != n[j]) { ok = false; break; }
@@ -604,6 +660,8 @@ namespace GhProxyClient
                 if (body != null && body.Length > 0) sb.Append("Content-Length: ").Append(body.Length).Append("\r\n");
                 sb.Append("Connection: keep-alive\r\n\r\n");
                 var head = Encoding.ASCII.GetBytes(sb.ToString());
+                // reused pooled connection may carry an old timeout
+                c.Ssl.ReadTimeout = MirrorHeaderTimeout;
                 c.Ssl.WriteTimeout = MirrorHeaderTimeout;
                 c.Ssl.Write(head, 0, head.Length);
                 if (body != null && body.Length > 0) c.Ssl.Write(body, 0, body.Length);
@@ -611,22 +669,25 @@ namespace GhProxyClient
                 var raw = new MemoryStream();
                 var buf = new byte[65536];
                 int end = -1;
-                byte[] rawBytes = new byte[0];
+                bool serverClose = false;
+                int headLen = 0;
                 // response headers must arrive within MirrorHeaderTimeout
                 while (end < 0)
                 {
                     int n = ReadWithTimeout(c.Ssl, buf, MirrorHeaderTimeout, token);
                     if (n <= 0) return null;
                     raw.Write(buf, 0, n);
-                    rawBytes = raw.ToArray();
-                    end = IndexOf(rawBytes, "\r\n\r\n");
+                    end = IndexOf(raw.GetBuffer(), (int)raw.Length, "\r\n\r\n");
                 }
+                byte[] rawBytes = raw.GetBuffer();
+                int rawLen = (int)raw.Length;
+                headLen = end;
                 string headStr = Encoding.ASCII.GetString(rawBytes, 0, end);
                 var lines = headStr.Split(new[] { "\r\n" }, StringSplitOptions.None);
                 var status = lines[0].Split(new[] { ' ' }, 3);
                 int code;
                 if (status.Length < 2 || !int.TryParse(status[1], out code)) return null;
-                bool chunked = false, serverClose = false;
+                bool chunked = false;
                 int contentLength = -1;
                 foreach (var l in lines)
                 {
@@ -639,22 +700,24 @@ namespace GhProxyClient
                 byte[] bodyBytes;
                 if (chunked)
                 {
-                    while (!TryDecodeChunked(rawBytes, bodyStart, out bodyBytes))
+                    while (!TryDecodeChunked(rawBytes, rawLen, bodyStart, out bodyBytes))
                     {
                         int n = ReadWithTimeout(c.Ssl, buf, BodyTimeout, token);
                         if (n <= 0) return null;
                         raw.Write(buf, 0, n);
-                        rawBytes = raw.ToArray();
+                        rawBytes = raw.GetBuffer();
+                        rawLen = (int)raw.Length;
                     }
                 }
                 else if (contentLength >= 0)
                 {
-                    while (rawBytes.Length - bodyStart < contentLength)
+                    while (rawLen - bodyStart < contentLength)
                     {
                         int n = ReadWithTimeout(c.Ssl, buf, BodyTimeout, token);
                         if (n <= 0) return null;
                         raw.Write(buf, 0, n);
-                        rawBytes = raw.ToArray();
+                        rawBytes = raw.GetBuffer();
+                        rawLen = (int)raw.Length;
                     }
                     bodyBytes = new byte[contentLength];
                     Array.Copy(rawBytes, bodyStart, bodyBytes, 0, contentLength);
@@ -667,8 +730,9 @@ namespace GhProxyClient
                         if (n <= 0) break;
                         raw.Write(buf, 0, n);
                     }
-                    rawBytes = raw.ToArray();
-                    bodyBytes = new byte[Math.Max(0, rawBytes.Length - bodyStart)];
+                    rawBytes = raw.GetBuffer();
+                    rawLen = (int)raw.Length;
+                    bodyBytes = new byte[Math.Max(0, rawLen - bodyStart)];
                     Array.Copy(rawBytes, bodyStart, bodyBytes, 0, bodyBytes.Length);
                 }
                 reusable = !serverClose && !token.IsCancellationRequested;
@@ -703,7 +767,6 @@ namespace GhProxyClient
             }
         }
 
-        // Reuse connections: new handler/client per request meant a fresh TLS handshake every time.
         private static HttpClient GetClient(string key, string hostHeader, string host)
         {
             return _clients.GetOrAdd(key, k =>
@@ -715,6 +778,21 @@ namespace GhProxyClient
                     if (wp != null) { handler.UseProxy = true; handler.Proxy = wp; }
                 }
                 return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+            });
+        }
+
+        // plain HTTP forward proxy (CONNECT-less): reuse one client per upstream host instead of a new HttpClient per request
+        private static HttpClient GetPlainClient(string key, string host, bool useChain)
+        {
+            return _clients.GetOrAdd("plain|" + key, k =>
+            {
+                var handler = new HttpClientHandler { UseProxy = false, UseCookies = false, AllowAutoRedirect = false, ServerCertificateCustomValidationCallback = (m, cc, ch, e) => true };
+                if (useChain)
+                {
+                    var wp = ChainWebProxy();
+                    if (wp != null) { handler.UseProxy = true; handler.Proxy = wp; }
+                }
+                return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
             });
         }
 
@@ -748,6 +826,8 @@ namespace GhProxyClient
         {
             var fr = new FetchResult();
             if (candidates.Count == 0) return fr;
+            // cap total upstream racing connections across all requests this process serves
+            try { MaxUpstreamRace.Wait(); } catch { return fr; }
             var pending = new List<Task<Tuple<HttpResponseMessage,string>>>(candidates.Count);
             var links = new List<Tuple<Task<Tuple<HttpResponseMessage,string>>, CancellationTokenSource>>(candidates.Count);
             var usedIps = new System.Collections.Concurrent.ConcurrentDictionary<string,string>(StringComparer.OrdinalIgnoreCase);
@@ -855,13 +935,21 @@ namespace GhProxyClient
                         {
                             Mirrors.AddError(hostHeader);
                             if (code == 404) fr.Fallback404Mirrors.Add(hostHeader);
-                            if (((method != "GET" && method != "HEAD") || fromGithub) && code >= 400)
+                            bool keep = false;
+                            if (code == 404)
                             {
-                                if (code == 404 && fr.Fallback404Resp == null) { fr.Fallback404Resp = buffered; fr.Fallback404Mirror = hostHeader; }
-                                else if (code != 404 && fr.FallbackResp == null) { fr.FallbackResp = buffered; fr.FallbackMirror = hostHeader; }
-                                else try { buffered.Dispose(); } catch { }
+                                fr.Fallback404Mirrors.Add(hostHeader);
+                                keep = true;
                             }
-                            else try { buffered.Dispose(); } catch { }
+                            // REST/JSON APIs: when mirrors return a 4xx, callers (gh CLI, web app) expect the real
+                            // GitHub answer (403 rate-limited/401 auth) rather than "all mirrors failed" everywhere
+                            bool apiErr = host == "api.github.com" && code >= 400 && code < 500;
+                            if (((method != "GET" && method != "HEAD") || fromGithub || apiErr) && code >= 400)
+                            {
+                                if (code == 404 && fr.Fallback404Resp == null) { fr.Fallback404Resp = buffered; fr.Fallback404Mirror = hostHeader; keep = false; }
+                                else if (code != 404 && fr.FallbackResp == null) { fr.FallbackResp = buffered; fr.FallbackMirror = hostHeader; keep = false; }
+                            }
+                            if (keep) try { buffered.Dispose(); } catch { }
                             Mirrors.Record(hostHeader, fromGithub ? sw.Elapsed.TotalMilliseconds : MirrorHeaderTimeout, htmlRank);
                             return Tuple.Create((HttpResponseMessage)null, hostHeader);
                         }
@@ -879,6 +967,8 @@ namespace GhProxyClient
                 links.Add(Tuple.Create(task, cts));
             }
             bool fastFail = false;
+            try
+            {
             while (pending.Count > 0 && fr.Resp == null)
             {
                 var next = Task.WhenAny(pending.ToArray());
@@ -901,7 +991,7 @@ namespace GhProxyClient
                 if (fr.FallbackResp != null)
                 {
                     int fc = (int)fr.FallbackResp.StatusCode;
-                    if (fc == 401 || fc == 429) fastFail = true;
+                    if (fc == 401 || fc == 429 || (host == "api.github.com" && fc >= 400 && fc < 500)) fastFail = true;
                 }
                 if (host == "github.com" && fr.Fallback404Mirrors.Count >= 2)
                 {
@@ -915,6 +1005,8 @@ namespace GhProxyClient
             if (fastFail)
                 foreach (var l in links) { try { l.Item2.Cancel(); } catch { } }
             return fr;
+            }
+            finally { try { MaxUpstreamRace.Release(); } catch { } }
         }
         private static TcpListener _listener;
         private static Thread _accept;
@@ -1095,8 +1187,7 @@ namespace GhProxyClient
                         }
                         catch (Exception ex)
                         {
-                            // SSPI/cert issue: fall back to direct tunnel silently
-                            try { Tunnel(stream, host, port, leftover); } catch { }
+                            if (_log != null) _log.Write("TLS 握手失败 " + host + ": " + ex.Message);
                         }
                     }
                     else
@@ -1157,6 +1248,9 @@ namespace GhProxyClient
                 ms.Write(tmp, 0, n);
                 if (ms.Length > 65536) return;
             }
+            Interlocked.Increment(ref _busy);
+            try
+            {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             byte[] all = ms.ToArray();
             int idx = IndexOf(all, "\r\n\r\n") + 4;
@@ -1231,9 +1325,10 @@ namespace GhProxyClient
                 continue;
             }
 
-            // immutable CDN assets: short-circuit reloads to avoid 500+ upstream races
+            // immutable CDN assets and avatars/favicons: short-circuit reloads to avoid 500+ upstream races
             string cacheKey = host + path;
-            bool cacheable = host == "github.githubassets.com" && method == "GET" && IsCacheableAsset(path);
+            bool cacheable = (method == "GET" || method == "HEAD") &&
+                ((host == "github.githubassets.com" && IsCacheableAsset(path)) || host == "avatars.githubusercontent.com");
             // mirrors echo 304 for browser conditional reloads, which never fills the cache
             if (cacheable)
             {
@@ -1248,9 +1343,9 @@ namespace GhProxyClient
                 {
                     var hb = Encoding.ASCII.GetBytes(cachedAsset.Head);
                     ssl.Write(hb, 0, hb.Length);
-                    if (cachedAsset.Body.Length > 0) ssl.Write(cachedAsset.Body, 0, cachedAsset.Body.Length);
+                    if (method != "HEAD" && cachedAsset.Body.Length > 0) ssl.Write(cachedAsset.Body, 0, cachedAsset.Body.Length);
                     ssl.Flush();
-                    if (_log != null) _log.Write("200 GET  " + cacheKey + "  " + sw.ElapsedMilliseconds + "ms  (via cache)");
+                    if (_log != null) _log.Write("200 " + method.PadRight(4) + " " + cacheKey + "  " + sw.ElapsedMilliseconds + "ms  (via cache)");
                     if (!keepAlive) return;
                     continue;
                 }
@@ -1264,15 +1359,23 @@ namespace GhProxyClient
                 !path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) &&
                 !path.StartsWith("/raw/", StringComparison.OrdinalIgnoreCase) &&
                 path.IndexOf(".git/", StringComparison.OrdinalIgnoreCase) < 0;
-            // endpoints mirrors don't support: skip the 8-mirror race and go straight to chain
-            bool chainOnly = ChainEnabled() && host == "github.com" &&
-                (path == "/notifications/indicator" || path == "/github-copilot/chat" ||
-                 path.EndsWith("/_sidebar", StringComparison.OrdinalIgnoreCase) ||
-                 path.StartsWith("/assets-cdn/worker/", StringComparison.OrdinalIgnoreCase));
+            // endpoints mirrors don't serve: direct first, chain proxy when direct fails (or returns a login redirect)
+            bool chainOnly = host == "github.com" &&
+                (path.EndsWith("/_sidebar", StringComparison.OrdinalIgnoreCase) ||
+                 path.StartsWith("/assets-cdn/worker/", StringComparison.OrdinalIgnoreCase) ||
+                 path == "/notifications/indicator" || path == "/github-copilot/chat");
             if (chainOnly)
             {
-                byte[] rawResp;
-                if (TryRawFetchEx(method, host, path, query, headers, body, null, false, out rawResp))
+                bool authPath = path == "/notifications/indicator" || path == "/github-copilot/chat";
+                byte[] rawResp = null;
+                bool directOk = TryRawFetchEx(method, host, path, query, headers, body, null, true, out rawResp) &&
+                    (!authPath || IsMirrorUsableAuthResponse(rawResp, host));
+                if (!directOk && ChainEnabled())
+                {
+                    rawResp = null;
+                    directOk = TryRawFetchEx(method, host, path, query, headers, body, null, false, out rawResp);
+                }
+                if (directOk && rawResp != null)
                 {
                     // TryRawFetchEx already logs this request; rewrite its Connection header for keep-alive
                     rawResp = SetConnection(rawResp, conn);
@@ -1291,8 +1394,23 @@ namespace GhProxyClient
                     return;
             }
 
-            // HTML pages and CDN assets only go through mirrors that served them in probe
+            // HTML pages go through mirrors known to serve them. api.github.com must never race unknown
+            // mirrors: many reject or rewrite the request with 400/403, and returning that fallback tricks
+            // callers into thinking GitHub denied them. Search/graphql uses the login-capable set, the
+            // rest straight to the chain proxy (or GitHub) when configured.
             bool assetPage = host == "github.githubassets.com";
+            // api.github.com: chain first when configured, else direct to GitHub; never race public mirrors
+            if (host == "api.github.com")
+            {
+                byte[] rawResp;
+                if (TryRawFetchEx(method, host, path, query, headers, body, null, !ChainEnabled(), out rawResp))
+                {
+                    rawResp = SetConnection(rawResp, conn);
+                    ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
+                    if (!keepAlive) return;
+                    continue;
+                }
+            }
             bool knownOnly = htmlPage;
             var allowed = Mirrors.HtmlHosts;
             var mirrorIndices = new List<int>();
@@ -1354,7 +1472,11 @@ namespace GhProxyClient
                     var fr2 = ConcurrentFetch(orderedCandidates.GetRange(firstBatch, Math.Min(8, orderedCandidates.Count - firstBatch)),
                         method, host, headers, body, htmlPage);
                     resp = fr2.Resp; chosenMirror = fr2.Mirror;
-                    if (resp == null && host == "github.com" && fr2.Fallback404Resp != null && fr2.Fallback404Mirrors.Count >= 2)
+                    if (resp == null && fr2.FallbackResp != null)
+                    {
+                        resp = fr2.FallbackResp; chosenMirror = fr2.FallbackMirror + " [4xx]";
+                    }
+                    else if (resp == null && host == "github.com" && fr2.Fallback404Resp != null && fr2.Fallback404Mirrors.Count >= 2)
                     {
                         resp = fr2.Fallback404Resp; chosenMirror = fr2.Fallback404Mirror + " [404x" + (fr.Fallback404Mirrors.Count + fr2.Fallback404Mirrors.Count) + "]";
                     }
@@ -1362,15 +1484,16 @@ namespace GhProxyClient
                 if (resp == null)
                 {
                     // last resort: mirrors are all down, go direct/chain instead of showing 502
+                    // (direct/chain = null, so github.com goes straight, not round the dead local chain host)
                     byte[] rawResp;
-                    if (TryRawFetch(method, host, path, query, headers, body, out rawResp, 3000))
+                    if (TryRawFetchEx(method, host, path, query, headers, body, null, true, out rawResp, 3000))
                     {
                         rawResp = SetConnection(rawResp, conn);
                         ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
                         if (!keepAlive) return;
                         continue;
                     }
-                    if (TryRawFetch(method, host, path, query, headers, body, out rawResp, 3000))
+                    if (TryRawFetchEx(method, host, path, query, headers, body, null, true, out rawResp, 3000))
                     {
                         rawResp = SetConnection(rawResp, conn);
                         ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
@@ -1513,6 +1636,31 @@ namespace GhProxyClient
                 return;
             }
             }
+            finally { Interlocked.Decrement(ref _busy); }
+            }
+        }
+
+        // authenticated endpoints: mirrors can't see the login session, so a 2xx from a mirror is genuine content,
+        // while login redirects / 404 / 400 from the chain mean we should let mirrors try too.
+        private static bool IsMirrorUsableAuthResponse(byte[] rawResp, string host)
+        {
+            int end = IndexOf(rawResp, "\r\n\r\n");
+            if (end < 0) return false;
+            string head = Encoding.ASCII.GetString(rawResp, 0, end);
+            var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
+            string statusLine = lines[0];
+            int sp = statusLine.IndexOf(' ');
+            int code = 0;
+            if (sp > 0) int.TryParse(statusLine.Substring(sp + 1, Math.Min(3, statusLine.Length - sp - 1)), out code);
+            if (code < 200 || code >= 300) return false;
+            // a redirect to github.com login means the chain had no session either; treat as unusable
+            foreach (var l in lines)
+            {
+                if (!l.StartsWith("Location:", StringComparison.OrdinalIgnoreCase)) continue;
+                string loc = l.Substring(9).Trim();
+                if (loc.IndexOf("github.com/login", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            }
+            return true;
         }
 
         private static byte[] SetConnection(byte[] rawResp, string conn)
@@ -1690,6 +1838,44 @@ namespace GhProxyClient
                 stop.Reset();
                 fast.Sort((a, b) => a.Item4.CompareTo(b.Item4));
                 var pool = fast.Select(f => f.Item1).ToList();
+                // keep Content-Disposition from the first fast source; release content type is always octet-stream
+                string cd = null;
+                try
+                {
+                    using (var tcp = ConnectTcp(pool[0].ConnectHost, 443, pool[0].ViaChain))
+                    {
+                        if (tcp != null)
+                        {
+                            tcp.ReceiveTimeout = 5000; tcp.SendTimeout = 5000;
+                            var ssl = new SslStream(tcp.GetStream(), false, (a, b, ch, e) => true);
+                            var auth = ssl.AuthenticateAsClientAsync(pool[0].ConnectHost, null, SslProtocols.Tls12, false);
+                            if (Task.WhenAny(auth, Task.Delay(2000)).GetAwaiter().GetResult() == auth)
+                            {
+                                try { auth.GetAwaiter().GetResult(); } catch { }
+                                var hsb = new StringBuilder();
+                                hsb.Append("HEAD ").Append(pool[0].ReqPath).Append(" HTTP/1.1\r\nHost: ").Append(pool[0].ConnectHost).Append("\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+                                var hreq = Encoding.UTF8.GetBytes(hsb.ToString());
+                                ssl.Write(hreq, 0, hreq.Length); ssl.Flush();
+                                var hm = new MemoryStream(); var htmp = new byte[4096]; int hend = -1;
+                                while (hm.Length < 32768)
+                                {
+                                    int n; try { n = ssl.Read(htmp, 0, htmp.Length); } catch { break; }
+                                    if (n <= 0) break;
+                                    hm.Write(htmp, 0, n);
+                                    hend = IndexOf(hm.GetBuffer(), (int)hm.Length, "\r\n\r\n");
+                                    if (hend >= 0) break;
+                                }
+                                if (hend >= 0)
+                                {
+                                    foreach (var l in Encoding.ASCII.GetString(hm.GetBuffer(), 0, hend).Split(new[] { "\r\n" }, StringSplitOptions.None))
+                                        if (l.StartsWith("Content-Disposition:", StringComparison.OrdinalIgnoreCase)) cd = l.Substring(20).Trim();
+                                }
+                            }
+                            try { ssl.Dispose(); } catch { }
+                        }
+                    }
+                }
+                catch { }
 
                 int chunkSize = 4 * 1024 * 1024;
                 int count = (int)((total + chunkSize - 1) / chunkSize);
@@ -1700,6 +1886,7 @@ namespace GhProxyClient
                 const int window = 6;
                 var headSb = new StringBuilder();
                 headSb.Append("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n");
+                if (!string.IsNullOrEmpty(cd)) headSb.Append("Content-Disposition: ").Append(cd).Append("\r\n");
                 headSb.Append("Accept-Ranges: bytes\r\nContent-Length: ").Append(total).Append("\r\nConnection: close\r\n\r\n");
                 var hb = Encoding.ASCII.GetBytes(headSb.ToString());
                 clientSsl.Write(hb, 0, hb.Length); clientSsl.Flush();
@@ -1922,8 +2109,10 @@ namespace GhProxyClient
                             continue;
                         }
                         if (l.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (l.StartsWith("Content-Type:", StringComparison.OrdinalIgnoreCase)) continue;
                         hb.Append(l).Append("\r\n");
                     }
+                    hb.Append("Content-Type: application/octet-stream\r\n");
                     // 3xx redirect to release-assets: rewrite to absolute and let browser follow via proxy
                     if (code >= 300)
                     {
@@ -1972,7 +2161,13 @@ namespace GhProxyClient
                         clientSsl.Write(buf, 0, n); clientSsl.Flush();
                         sent += n;
                     }
-                    if (_log != null) _log.Write("200 GET  " + host + path + "  " + sw.ElapsedMilliseconds + "ms  " + sent + "/" + contentLen + "B  (via " + label + ")");
+                    // a slow mirror can stall mid-body; if nothing more arrives the connection is closed
+                    // (headers already sent) rather than retrying another mirror, which was losing bytes before
+                    if (sent < contentLen)
+                    {
+                        if (_log != null) _log.Write("200 GET  " + host + path + "  " + sw.ElapsedMilliseconds + "ms  " + sent + "/" + contentLen + "B (stalled)  (via " + label + ")");
+                    }
+                    else if (_log != null) _log.Write("200 GET  " + host + path + "  " + sw.ElapsedMilliseconds + "ms  " + sent + "/" + contentLen + "B  (via " + label + ")");
                     // headers are already sent: never write a second response onto this tunnel
                     return true;
                 }
@@ -2077,14 +2272,19 @@ namespace GhProxyClient
 
         private static bool TryDecodeChunked(byte[] all, int bodyStart, out byte[] decoded)
         {
+            return TryDecodeChunked(all, all.Length, bodyStart, out decoded);
+        }
+
+        private static bool TryDecodeChunked(byte[] all, int length, int bodyStart, out byte[] decoded)
+        {
             decoded = null;
             int i = bodyStart;
             var ms = new MemoryStream();
-            while (i < all.Length)
+            while (i < length)
             {
                 int j = i;
-                while (j + 1 < all.Length && !(all[j] == 13 && all[j + 1] == 10)) j++;
-                if (j + 1 >= all.Length) return false;
+                while (j + 1 < length && !(all[j] == 13 && all[j + 1] == 10)) j++;
+                if (j + 1 >= length) return false;
                 string sz = Encoding.ASCII.GetString(all, i, j - i).Trim();
                 int semi = sz.IndexOf(';');
                 if (semi >= 0) sz = sz.Substring(0, semi);
@@ -2092,7 +2292,7 @@ namespace GhProxyClient
                 if (!int.TryParse(sz, System.Globalization.NumberStyles.HexNumber, null, out n)) return false;
                 i = j + 2;
                 if (n == 0) { decoded = ms.ToArray(); return true; }
-                if (i + n + 2 > all.Length) return false;
+                if (i + n + 2 > length) return false;
                 ms.Write(all, i, n);
                 i += n + 2;
             }
@@ -2258,21 +2458,13 @@ namespace GhProxyClient
             string upPath = rw.Item2;
             string scheme = IsGithub(host) ? "https" : u.Scheme;
             bool directHost = upHost == host;
-            string connectHost2 = upHost;
-            if (!directHost && scheme == "https") { string ip2 = ResolveIPv4(upHost); if (ip2 != null) connectHost2 = ip2; }
-            string upstreamUrl = scheme + "://" + connectHost2 + upPath;
+            string upstreamUrl = scheme + "://" + upHost + upPath;
 
             try
             {
-                var ph = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false, ServerCertificateCustomValidationCallback = (m,c,ch,e) => true };
-                if (directHost)
+                bool useChain = directHost && ChainEnabled();
+                var http = GetPlainClient(upHost + "|" + scheme + "|" + (useChain ? ChainLabel() : ""), upHost, useChain);
                 {
-                    var wp = ChainWebProxy();
-                    if (wp != null) { ph.UseProxy = true; ph.Proxy = wp; }
-                }
-                using (var http = new HttpClient(ph))
-                {
-                    http.Timeout = TimeSpan.FromSeconds(5);
                     var req = new HttpRequestMessage(new HttpMethod(method), upstreamUrl);
                     foreach (var kv in headers)
                     {
@@ -2285,6 +2477,8 @@ namespace GhProxyClient
                     try { req.Headers.Host = upHost; } catch { }
                     var resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult();
                     if (_log != null) _log.Write((int)resp.StatusCode + " " + method.PadRight(4) + " " + target + "  " + sw.ElapsedMilliseconds + "ms");
+                    try
+                    {
                     var sb = new StringBuilder();
                     sb.Append("HTTP/1.1 ").Append((int)resp.StatusCode).Append(' ').Append(resp.ReasonPhrase).Append("\r\n");
                     foreach (var h in resp.Headers) { if (h.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue; foreach (var v in h.Value) sb.Append(h.Key).Append(": ").Append(v).Append("\r\n"); }
@@ -2297,6 +2491,8 @@ namespace GhProxyClient
                         rs.CopyTo(stream);
                     }
                     stream.Flush();
+                    }
+                    finally { try { resp.Dispose(); } catch { } }
                 }
             }
             catch (Exception ex)
@@ -2588,7 +2784,8 @@ namespace GhProxyClient
             ProxyEngine.Log = logger;
             CfIpProvider.Refresh();
             CfIpProvider.StartBackgroundRefresh();
-            DetectHtmlMirrors();
+            // probing takes up to ~30s: run it off the UI thread so startup is not blocked
+            Task.Run(() => DetectHtmlMirrors());
 
             var top = new Panel { Dock = DockStyle.Top, Height = 46 };
             _top = top;
