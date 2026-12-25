@@ -1276,9 +1276,12 @@ namespace GhProxyClient
             // large release downloads: stream from chain directly, writing each chunk as it arrives
             bool releaseDownload = (host == "github.com" && path.Contains("/releases/download/")) ||
                 host == "release-assets.githubusercontent.com" || host == "objects.githubusercontent.com";
-            if (releaseDownload && method == "GET" &&
-                StreamLargeDownload(ssl, host, path, query, headers, conn))
-                return;
+            if (releaseDownload && method == "GET")
+            {
+                if (StreamParallelDownload(ssl, host, path, query, headers) ||
+                    StreamLargeDownload(ssl, host, path, query, headers, conn))
+                    return;
+            }
 
             // HTML pages and CDN assets only go through mirrors that served them in probe
             bool assetPage = host == "github.githubassets.com";
@@ -1518,6 +1521,287 @@ namespace GhProxyClient
             Buffer.BlockCopy(hb, 0, result, 0, hb.Length);
             Buffer.BlockCopy(rawResp, end + 4, result, hb.Length, bodyLen);
             return result;
+        }
+
+        private sealed class RangeSource
+        {
+            public string ConnectHost, ReqPath, Label;
+            public bool ViaChain;
+        }
+
+        private static List<RangeSource> BuildRangeSources(string host, string path, string query)
+        {
+            var list = new List<RangeSource>();
+            if (host == "github.com")
+            {
+                var allIdx = new List<int>();
+                for (int i = 0; i < Mirrors.List.Length; i++) allIdx.Add(i);
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var mh in Mirrors.Ordered(ToHosts(allIdx), false))
+                {
+                    int mi = IndexOfHost(allIdx, mh);
+                    var rrw = Rewrite(host, path, query, mi);
+                    if (rrw.Item1 != host && seen.Add(rrw.Item1))
+                        list.Add(new RangeSource { ConnectHost = rrw.Item1, ReqPath = rrw.Item2, Label = rrw.Item1 });
+                }
+            }
+            if (ChainEnabled())
+                list.Add(new RangeSource { ConnectHost = host, ReqPath = path + (string.IsNullOrEmpty(query) ? "" : "?" + query),
+                    ViaChain = true, Label = host + " + chain " + ChainLabel() });
+            return list;
+        }
+
+        // Probe 2MB Range on candidate mirrors; mirrors that only send headers then stall are excluded.
+        private static Tuple<RangeSource, byte[], int, int> ProbeFastSource(RangeSource src, string host,
+            Dictionary<string, string> headers, ManualResetEvent stop)
+        {
+            try
+            {
+                using (var tcp = ConnectTcp(src.ConnectHost, 443, src.ViaChain))
+                {
+                    if (tcp == null) return null;
+                    tcp.ReceiveTimeout = 5000; tcp.SendTimeout = 5000;
+                    var ssl = new SslStream(tcp.GetStream(), false, (a, b, ch, e) => true);
+                    var auth = ssl.AuthenticateAsClientAsync(src.ConnectHost, null, SslProtocols.Tls12, false);
+                    if (Task.WhenAny(auth, Task.Delay(3000)).GetAwaiter().GetResult() != auth) return null;
+                    try { auth.GetAwaiter().GetResult(); } catch { return null; }
+                    var sb = new StringBuilder();
+                    sb.Append("GET ").Append(src.ReqPath).Append(" HTTP/1.1\r\n");
+                    sb.Append("Host: ").Append(src.ConnectHost).Append("\r\n");
+                    sb.Append("Range: bytes=0-2097151\r\nAccept-Encoding: identity\r\n");
+                    foreach (var kv in headers)
+                    {
+                        string k = kv.Key;
+                        if (k.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
+                            k.Equals("Range", StringComparison.OrdinalIgnoreCase) ||
+                            k.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase) ||
+                            k.Equals("Connection", StringComparison.OrdinalIgnoreCase) ||
+                            k.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                            k.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
+                            k.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                        sb.Append(k).Append(": ").Append(kv.Value).Append("\r\n");
+                    }
+                    sb.Append("Connection: close\r\n\r\n");
+                    var req = Encoding.UTF8.GetBytes(sb.ToString());
+                    ssl.Write(req, 0, req.Length); ssl.Flush();
+                    var headMs = new MemoryStream();
+                    var tmp = new byte[4096];
+                    int end = -1;
+                    while (headMs.Length < 65536)
+                    {
+                        int n;
+                        try { n = ssl.Read(tmp, 0, tmp.Length); } catch { return null; }
+                        if (n <= 0) return null;
+                        headMs.Write(tmp, 0, n);
+                        end = IndexOf(headMs.ToArray(), "\r\n\r\n");
+                        if (end >= 0) break;
+                    }
+                    if (end < 0) return null;
+                    byte[] all = headMs.ToArray();
+                    string head = Encoding.ASCII.GetString(all, 0, end);
+                    if (head.IndexOf(" 206", StringComparison.Ordinal) < 0) return null;
+                    int cr = head.IndexOf("Content-Range:", StringComparison.OrdinalIgnoreCase);
+                    if (cr < 0) return null;
+                    int slash = head.IndexOf('/', cr);
+                    long total = -1;
+                    if (slash >= 0)
+                    {
+                        int eol = head.IndexOf("\r\n", slash);
+                        if (eol < 0) eol = head.Length;
+                        long.TryParse(head.Substring(slash + 1, eol - slash - 1).Trim(), out total);
+                    }
+                    int bodyStart = end + 4;
+                    var body = new MemoryStream();
+                    if (bodyStart < all.Length) body.Write(all, bodyStart, all.Length - bodyStart);
+                    var buf = new byte[65536];
+                    while (body.Length < 2097152)
+                    {
+                        if (stop != null && stop.WaitOne(0)) return null;
+                        int n;
+                        try { n = ssl.Read(buf, 0, (int)Math.Min(buf.Length, 2097152 - body.Length)); } catch { return null; }
+                        if (n <= 0) break;
+                        body.Write(buf, 0, n);
+                    }
+                    if (body.Length < 2097152) return null;
+                    return Tuple.Create(src, body.ToArray(), (int)total, 2097152);
+                }
+            }
+            catch { return null; }
+        }
+
+        // Ordered parallel chunks onto one browser response, with fast-source probing and single-stream fallback.
+        private static bool StreamParallelDownload(SslStream clientSsl, string host, string path, string query,
+            Dictionary<string, string> headers)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var allSources = BuildRangeSources(host, path, query);
+            if (allSources.Count == 0) return false;
+
+            using (var stop = new ManualResetEvent(false))
+            {
+                var probes = new List<Task<Tuple<RangeSource, byte[], int, int>>>();
+                foreach (var src in allSources)
+                    probes.Add(Task.Run(() => ProbeFastSource(src, host, headers, stop)));
+                var fast = new List<Tuple<RangeSource, byte[], int, int>>();
+                var done = 0; long total = -1;
+                while (done < probes.Count)
+                {
+                    var first = Task.WhenAny(probes.ToArray());
+                    if (Task.WhenAny(first, Task.Delay(5000)).GetAwaiter().GetResult() != first) break;
+                    var t = first.GetAwaiter().GetResult();
+                    probes.Remove(t); done++;
+                    if (t.Result != null)
+                    {
+                        if (total < 0) total = t.Result.Item3;
+                        if (total == t.Result.Item3 && fast.Count < 6) fast.Add(t.Result);
+                        else if (total != t.Result.Item3) return false;
+                    }
+                }
+                stop.Set();
+                long probeMs = sw.ElapsedMilliseconds;
+                if (_log != null) _log.Write("RANGEPROBE " + host + path + "  fast=" + fast.Count + "/" + allSources.Count + " total=" + total + "  " + sw.ElapsedMilliseconds + "ms");
+                if (fast.Count < 2 || total < 8L * 1024 * 1024) return false;
+                stop.Reset();
+                fast.Sort((a, b) => a.Item4.CompareTo(b.Item4));
+                var pool = fast.Select(f => f.Item1).ToList();
+
+                int chunkSize = 4 * 1024 * 1024;
+                int count = (int)((total + chunkSize - 1) / chunkSize);
+                var parts = new byte[count][];
+                var ready = new bool[count];
+                var gate = new object();
+                bool failed = false;
+                const int window = 6;
+                var headSb = new StringBuilder();
+                headSb.Append("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n");
+                headSb.Append("Accept-Ranges: bytes\r\nContent-Length: ").Append(total).Append("\r\nConnection: close\r\n\r\n");
+                var hb = Encoding.ASCII.GetBytes(headSb.ToString());
+                clientSsl.Write(hb, 0, hb.Length); clientSsl.Flush();
+
+                int launched = 0, written = 0;
+                var tasks = new List<Task>();
+                Action launch = () =>
+                {
+                    while (launched < count && launched - written < window)
+                    {
+                        int idx = launched++;
+                        tasks.Add(Task.Run(() =>
+                        {
+                            long start = (long)idx * chunkSize;
+                            int len = (int)Math.Min(chunkSize, total - start);
+                            for (int retry = 0; retry < 3 && !stop.WaitOne(0); retry++)
+                            {
+                                var src = pool[(idx + retry) % pool.Count];
+                                byte[] got;
+                                if (FetchRange(src, host, start, len, headers, out got) && got.Length == len)
+                                {
+                                    lock (gate) { parts[idx] = got; ready[idx] = true; Monitor.PulseAll(gate); }
+                                    return;
+                                }
+                            }
+                            lock (gate) { failed = true; Monitor.PulseAll(gate); }
+                            stop.Set();
+                        }));
+                    }
+                };
+                lock (gate)
+                {
+                    launch();
+                    while (written < count)
+                    {
+                        if (!ready[written])
+                        {
+                            if (failed) break;
+                            Monitor.Wait(gate, 3000);
+                            continue;
+                        }
+                        byte[] part = parts[written];
+                        parts[written] = null;
+                        written++;
+                        Monitor.PulseAll(gate);
+                        Monitor.Exit(gate);
+                        try { clientSsl.Write(part, 0, part.Length); clientSsl.Flush(); }
+                        catch { failed = true; stop.Set(); }
+                        Monitor.Enter(gate);
+                        if (failed) break;
+                        launch();
+                    }
+                }
+                stop.Set();
+                if (_log != null) _log.Write((failed ? "206" : "200") + " GET  " + host + path + "  " + sw.ElapsedMilliseconds + "ms  " +
+                    ((long)written * chunkSize > total ? total : (long)written * chunkSize) + "B/" + total + "B (" + window + "x" + pool.Count +
+                    " range probe=" + probeMs + "ms)  (via " + string.Join(",", pool.Select(p => p.Label)) + ")");
+                return true;
+            }
+        }
+
+        private static bool FetchRange(RangeSource src, string host, long start, int len,
+            Dictionary<string, string> headers, out byte[] data)
+        {
+            data = null;
+            try
+            {
+                using (var tcp = ConnectTcp(src.ConnectHost, 443, src.ViaChain))
+                {
+                    if (tcp == null) return false;
+                    tcp.ReceiveTimeout = 15000; tcp.SendTimeout = 10000;
+                    var ssl = new SslStream(tcp.GetStream(), false, (a, b, ch, e) => true);
+                    var auth = ssl.AuthenticateAsClientAsync(src.ConnectHost, null, SslProtocols.Tls12, false);
+                    if (Task.WhenAny(auth, Task.Delay(3000)).GetAwaiter().GetResult() != auth) return false;
+                    try { auth.GetAwaiter().GetResult(); } catch { return false; }
+                    var sb = new StringBuilder();
+                    sb.Append("GET ").Append(src.ReqPath).Append(" HTTP/1.1\r\n");
+                    sb.Append("Host: ").Append(src.ConnectHost).Append("\r\n");
+                    sb.Append("Range: bytes=").Append(start).Append('-').Append(start + len - 1).Append("\r\n");
+                    sb.Append("Accept-Encoding: identity\r\n");
+                    foreach (var kv in headers)
+                    {
+                        string k = kv.Key;
+                        if (k.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
+                            k.Equals("Range", StringComparison.OrdinalIgnoreCase) ||
+                            k.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase) ||
+                            k.Equals("Connection", StringComparison.OrdinalIgnoreCase) ||
+                            k.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                            k.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
+                            k.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                        sb.Append(k).Append(": ").Append(kv.Value).Append("\r\n");
+                    }
+                    sb.Append("Connection: close\r\n\r\n");
+                    var req = Encoding.UTF8.GetBytes(sb.ToString());
+                    ssl.Write(req, 0, req.Length); ssl.Flush();
+                    var headMs = new MemoryStream();
+                    var tmp = new byte[4096];
+                    int end = -1;
+                    while (headMs.Length < 65536)
+                    {
+                        int n;
+                        try { n = ssl.Read(tmp, 0, tmp.Length); } catch { return false; }
+                        if (n <= 0) return false;
+                        headMs.Write(tmp, 0, n);
+                        end = IndexOf(headMs.ToArray(), "\r\n\r\n");
+                        if (end >= 0) break;
+                    }
+                    if (end < 0) return false;
+                    byte[] all = headMs.ToArray();
+                    string head = Encoding.ASCII.GetString(all, 0, end);
+                    if (head.IndexOf(" 206", StringComparison.Ordinal) < 0) return false;
+                    int bodyStart = end + 4;
+                    var body = new MemoryStream();
+                    if (bodyStart < all.Length) body.Write(all, bodyStart, all.Length - bodyStart);
+                    var buf = new byte[65536];
+                    while (body.Length < len)
+                    {
+                        int n;
+                        try { n = ssl.Read(buf, 0, (int)Math.Min(buf.Length, len - body.Length)); } catch { return false; }
+                        if (n <= 0) break;
+                        body.Write(buf, 0, n);
+                    }
+                    if (body.Length != len) return false;
+                    data = body.ToArray();
+                    return true;
+                }
+            }
+            catch { return false; }
         }
 
         // Stream a large download from chain/mirror to the browser chunk by chunk (no full-body buffering).
@@ -2330,7 +2614,7 @@ namespace GhProxyClient
             var clearLogBtn = new NoFocusButton
             {
                 Text = "清理", TabStop = false, FlatStyle = FlatStyle.Flat,
-                Font = new System.Drawing.Font("Microsoft YaHei UI", 8.5F),
+                Font = new System.Drawing.Font("Microsoft YaHei UI", 9F),
                 AutoSize = false, Padding = Padding.Empty,
                 TextAlign = System.Drawing.ContentAlignment.MiddleCenter
             };
@@ -2349,8 +2633,8 @@ namespace GhProxyClient
             Action layoutBottom = () =>
             {
                 themeBtn.SetBounds(12, 1, 26, bottom.ClientSize.Height - 2);
-                clearLogBtn.SetBounds(42, 1, 48, bottom.ClientSize.Height - 2);
-                stats.SetBounds(94, 0, Math.Max(0, bottom.ClientSize.Width - 94), bottom.ClientSize.Height);
+                clearLogBtn.SetBounds(42, 1, 84, bottom.ClientSize.Height - 2);
+                stats.SetBounds(132, 0, Math.Max(0, bottom.ClientSize.Width - 132), bottom.ClientSize.Height);
             };
             bottom.Resize += (s, e) => layoutBottom();
             layoutBottom();
@@ -2635,6 +2919,7 @@ namespace GhProxyClient
         // probe all mirrors in parallel once on startup and on proxy list save
         public static void DetectHtmlMirrors()
         {
+            Mirrors.ResetLatency();
             var snapshot = Mirrors.List;
             var hosts = new ConcurrentBag<string>();
             var assets = new ConcurrentBag<string>();
@@ -2644,8 +2929,14 @@ namespace GhProxyClient
                 if (m == "jsdelivr") return;
                 Uri mu;
                 if (!Uri.TryCreate(m, UriKind.Absolute, out mu)) return;
-                if (ProbeHtmlWithRetry(m)) hosts.Add(mu.Host);
-                if (ProbeAsset(m)) assets.Add(mu.Host);
+                var sw = Stopwatch.StartNew();
+                bool htmlOk = ProbeHtmlWithRetry(m);
+                if (htmlOk) hosts.Add(mu.Host);
+                Mirrors.Record(mu.Host, htmlOk ? sw.Elapsed.TotalMilliseconds : ProxyEngine.MirrorHeaderTimeout, true);
+                sw.Restart();
+                bool assetOk = ProbeAsset(m);
+                if (assetOk) assets.Add(mu.Host);
+                Mirrors.Record(mu.Host, assetOk ? sw.Elapsed.TotalMilliseconds : ProxyEngine.MirrorHeaderTimeout, false);
             });
             Mirrors.HtmlHosts = new HashSet<string>(hosts, StringComparer.OrdinalIgnoreCase);
             Mirrors.AssetHosts = new HashSet<string>(assets, StringComparer.OrdinalIgnoreCase);
@@ -2764,8 +3055,9 @@ namespace GhProxyClient
                 Text = "代理列表",
                 Width = (int)Math.Round(760 * df), Height = (int)Math.Round(440 * df),
                 AutoScaleMode = AutoScaleMode.None,
+                MinimumSize = new Size((int)Math.Round(700 * df), (int)Math.Round(360 * df)),
                 StartPosition = FormStartPosition.CenterParent,
-                MinimizeBox = false, MaximizeBox = false,
+                MinimizeBox = false,
                 Font = Font, Icon = Icon
             };
             var grid = new DataGridView
@@ -2920,7 +3212,7 @@ namespace GhProxyClient
             };
             dlg.Shown += (s, e) =>
             {
-                grid.ColumnHeadersHeight += 5;
+                grid.ColumnHeadersHeight = (int)Math.Round(36 * df);
                 layoutButtons();
                 ApplyDarkChrome(dlg.Handle, grid, Settings.Dark);
             };
