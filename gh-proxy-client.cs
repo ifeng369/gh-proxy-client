@@ -2262,7 +2262,7 @@ namespace GhProxyClient
                         int sp = st.IndexOf(' ');
                         if (sp >= 0) st = st.Substring(0, sp);
                         _log.Write(st + " " + method.PadRight(4) + " " + host + path + "  " + sw.ElapsedMilliseconds + "ms  (via " + host +
-                            (bindIp != null ? "@" + bindIp : (ChainEnabled() ? " + chain " + ChainLabel() : "")) + ")");
+                            (bindIp != null ? "@" + bindIp : (!preferDirect && ChainEnabled() ? " + chain " + ChainLabel() : " direct")) + ")");
                     }
                     return true;
                 }
