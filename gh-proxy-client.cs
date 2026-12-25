@@ -1389,6 +1389,20 @@ namespace GhProxyClient
                 host == "release-assets.githubusercontent.com" || host == "objects.githubusercontent.com";
             if (releaseDownload && method == "GET")
             {
+                // download tools send their own Range chunks: pass them straight through (chain/direct)
+                // instead of re-splitting and probing the whole file per chunk
+                string rangeHeader;
+                if (headers.TryGetValue("Range", out rangeHeader) && !string.IsNullOrEmpty(rangeHeader))
+                {
+                    byte[] rangeResp;
+                    if (TryRawFetchEx(method, host, path, query, headers, body, null, !ChainEnabled(), out rangeResp, 3000))
+                    {
+                        rangeResp = SetConnection(rangeResp, conn);
+                        ssl.Write(rangeResp, 0, rangeResp.Length); ssl.Flush();
+                        if (!keepAlive) return;
+                        continue;
+                    }
+                }
                 if (StreamParallelDownload(ssl, host, path, query, headers) ||
                     StreamLargeDownload(ssl, host, path, query, headers, conn))
                     return;
