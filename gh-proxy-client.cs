@@ -903,6 +903,14 @@ namespace GhProxyClient
                     int fc = (int)fr.FallbackResp.StatusCode;
                     if (fc == 401 || fc == 429) fastFail = true;
                 }
+                if (host == "github.com" && fr.Fallback404Mirrors.Count >= 2)
+                {
+                    // two mirrors independently returned GitHub's 404, no need to wait for the rest
+                    fr.Resp = fr.Fallback404Resp;
+                    fr.Mirror = fr.Fallback404Mirror + " [404x" + fr.Fallback404Mirrors.Count + "]";
+                    foreach (var l in links) { try { l.Item2.Cancel(); } catch { } }
+                    break;
+                }
             }
             if (fastFail)
                 foreach (var l in links) { try { l.Item2.Cancel(); } catch { } }
@@ -1340,11 +1348,29 @@ namespace GhProxyClient
                     // mirrors cache stale 404s for avatars/assets; only github.com pages can confirm a real 404
                     resp = fr.Fallback404Resp; chosenMirror = fr.Fallback404Mirror + " [404x" + fr.Fallback404Mirrors.Count + "]";
                 }
+                if (resp == null && orderedCandidates.Count > firstBatch)
+                {
+                    // first batch failed: try the remaining mirrors before giving up
+                    var fr2 = ConcurrentFetch(orderedCandidates.GetRange(firstBatch, Math.Min(8, orderedCandidates.Count - firstBatch)),
+                        method, host, headers, body, htmlPage);
+                    resp = fr2.Resp; chosenMirror = fr2.Mirror;
+                    if (resp == null && host == "github.com" && fr2.Fallback404Resp != null && fr2.Fallback404Mirrors.Count >= 2)
+                    {
+                        resp = fr2.Fallback404Resp; chosenMirror = fr2.Fallback404Mirror + " [404x" + (fr.Fallback404Mirrors.Count + fr2.Fallback404Mirrors.Count) + "]";
+                    }
+                }
                 if (resp == null)
                 {
                     // last resort: mirrors are all down, go direct/chain instead of showing 502
                     byte[] rawResp;
-                    if (TryRawFetch(method, host, path, query, headers, body, out rawResp))
+                    if (TryRawFetch(method, host, path, query, headers, body, out rawResp, 3000))
+                    {
+                        rawResp = SetConnection(rawResp, conn);
+                        ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
+                        if (!keepAlive) return;
+                        continue;
+                    }
+                    if (TryRawFetch(method, host, path, query, headers, body, out rawResp, 3000))
                     {
                         rawResp = SetConnection(rawResp, conn);
                         ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
@@ -1956,13 +1982,13 @@ namespace GhProxyClient
             return false;
         }
 
-        private static bool TryRawFetch(string method, string host, string path, string query, Dictionary<string, string> headers, byte[] body, out byte[] response)
+        private static bool TryRawFetch(string method, string host, string path, string query, Dictionary<string, string> headers, byte[] body, out byte[] response, int handshakeMs = 0)
         {
-            return TryRawFetchEx(method, host, path, query, headers, body, null, false, out response);
+            return TryRawFetchEx(method, host, path, query, headers, body, null, false, out response, handshakeMs);
         }
 
         // If bindIp is set, connect to that IP while keeping SNI/Host = host (only for CF mirrors).
-        private static bool TryRawFetchEx(string method, string host, string path, string query, Dictionary<string, string> headers, byte[] body, string bindIp, bool preferDirect, out byte[] response)
+        private static bool TryRawFetchEx(string method, string host, string path, string query, Dictionary<string, string> headers, byte[] body, string bindIp, bool preferDirect, out byte[] response, int handshakeMs = 0)
         {
             response = null;
             var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -1975,7 +2001,8 @@ namespace GhProxyClient
                     var ns = tcp.GetStream();
                     var ssl = new SslStream(ns, false, (a, b, ch, e) => true);
                     var auth = ssl.AuthenticateAsClientAsync(host, null, SslProtocols.Tls12, false);
-                    if (Task.WhenAny(auth, Task.Delay(HandshakeTimeout)).GetAwaiter().GetResult() != auth) return false;
+                    int hs = handshakeMs > 0 ? handshakeMs : HandshakeTimeout;
+                    if (Task.WhenAny(auth, Task.Delay(hs)).GetAwaiter().GetResult() != auth) return false;
                     try { auth.GetAwaiter().GetResult(); } catch { return false; }
                     string pq = path + (string.IsNullOrEmpty(query) ? "" : "?" + query);
                     var sb = new StringBuilder();
