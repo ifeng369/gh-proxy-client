@@ -1226,6 +1226,12 @@ namespace GhProxyClient
             // immutable CDN assets: short-circuit reloads to avoid 500+ upstream races
             string cacheKey = host + path;
             bool cacheable = host == "github.githubassets.com" && method == "GET" && IsCacheableAsset(path);
+            // mirrors echo 304 for browser conditional reloads, which never fills the cache
+            if (cacheable)
+            {
+                headers.Remove("If-None-Match");
+                headers.Remove("If-Modified-Since");
+            }
             if (cacheable)
             {
                 CachedAsset cachedAsset;
@@ -1267,6 +1273,13 @@ namespace GhProxyClient
                     continue;
                 }
             }
+            // large release downloads: stream from chain directly, writing each chunk as it arrives
+            bool releaseDownload = (host == "github.com" && path.Contains("/releases/download/")) ||
+                host == "release-assets.githubusercontent.com" || host == "objects.githubusercontent.com";
+            if (releaseDownload && method == "GET" &&
+                StreamLargeDownload(ssl, host, path, query, headers, conn))
+                return;
+
             // HTML pages and CDN assets only go through mirrors that served them in probe
             bool assetPage = host == "github.githubassets.com";
             bool knownOnly = htmlPage;
@@ -1484,6 +1497,11 @@ namespace GhProxyClient
             bool done = false;
             for (int i = 1; i < lines.Length; i++)
             {
+                if (lines[i].StartsWith("Location:", StringComparison.OrdinalIgnoreCase))
+                {
+                    sb.Append("Location: ").Append(NormalizeMirrorLocation(lines[i].Substring(9).Trim())).Append("\r\n");
+                    continue;
+                }
                 if (lines[i].StartsWith("Connection:", StringComparison.OrdinalIgnoreCase) ||
                     lines[i].StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1500,6 +1518,158 @@ namespace GhProxyClient
             Buffer.BlockCopy(hb, 0, result, 0, hb.Length);
             Buffer.BlockCopy(rawResp, end + 4, result, hb.Length, bodyLen);
             return result;
+        }
+
+        // Stream a large download from chain/mirror to the browser chunk by chunk (no full-body buffering).
+        private static bool StreamLargeDownload(SslStream clientSsl, string host, string path, string query,
+            Dictionary<string, string> headers, string conn)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            string pq = path + (string.IsNullOrEmpty(query) ? "" : "?" + query);
+            var attempts = new List<Tuple<string, string, bool, string>>();
+            if (host != "github.com")
+            {
+                if (ChainEnabled()) attempts.Add(Tuple.Create(host, pq, true, host + " + chain " + ChainLabel()));
+            }
+            else
+            {
+                var allIdx = new List<int>();
+                for (int i = 0; i < Mirrors.List.Length; i++) allIdx.Add(i);
+                foreach (var mh in Mirrors.Ordered(ToHosts(allIdx), false))
+                {
+                    int mi = IndexOfHost(allIdx, mh);
+                    var rrw = Rewrite(host, path, query, mi);
+                    if (rrw.Item1 != host) attempts.Add(Tuple.Create(rrw.Item1, rrw.Item2, false, rrw.Item1));
+                    if (attempts.Count >= 4) break;
+                }
+                if (ChainEnabled()) attempts.Add(Tuple.Create(host, pq, true, host + " + chain " + ChainLabel()));
+            }
+            foreach (var attempt in attempts)
+            {
+                string connectHost = attempt.Item1, reqPath = attempt.Item2;
+                bool viaChain = attempt.Item3;
+                string label = attempt.Item4;
+                try
+                {
+                using (var tcp = ConnectTcp(connectHost, 443, viaChain))
+                {
+                    if (tcp == null) continue;
+                    tcp.ReceiveTimeout = 30000; tcp.SendTimeout = 10000;
+                    var ssl = new SslStream(tcp.GetStream(), false, (a, b, ch, e) => true);
+                    var auth = ssl.AuthenticateAsClientAsync(connectHost, null, SslProtocols.Tls12, false);
+                    if (Task.WhenAny(auth, Task.Delay(3000)).GetAwaiter().GetResult() != auth) continue;
+                    try { auth.GetAwaiter().GetResult(); } catch { continue; }
+                    ssl.ReadTimeout = 4000;
+                    var sb = new StringBuilder();
+                    sb.Append("GET ").Append(reqPath).Append(" HTTP/1.1\r\n");
+                    sb.Append("Host: ").Append(connectHost).Append("\r\n");
+                    foreach (var kv in headers)
+                    {
+                        string k = kv.Key;
+                        if (k.Equals("Host", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (k.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (k.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (k.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (k.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                        sb.Append(k).Append(": ").Append(kv.Value).Append("\r\n");
+                    }
+                    sb.Append("Connection: close\r\n\r\n");
+                    var req = Encoding.UTF8.GetBytes(sb.ToString());
+                    ssl.Write(req, 0, req.Length); ssl.Flush();
+                    var headMs = new MemoryStream();
+                    var tmp = new byte[4096];
+                    int end = -1;
+                    while (headMs.Length < 65536)
+                    {
+                        int n;
+                        try { n = ssl.Read(tmp, 0, tmp.Length); } catch { break; }
+                        if (n <= 0) break;
+                        headMs.Write(tmp, 0, n);
+                        end = IndexOf(headMs.ToArray(), "\r\n\r\n");
+                        if (end >= 0) break;
+                    }
+                    if (end < 0) continue;
+                    byte[] all = headMs.ToArray();
+                    var lines = Encoding.ASCII.GetString(all, 0, end).Split(new[] { "\r\n" }, StringSplitOptions.None);
+                    string statusLine = lines[0];
+                    int sp = statusLine.IndexOf(' ');
+                    int code = 0;
+                    if (sp > 0) int.TryParse(statusLine.Substring(sp + 1, Math.Min(3, statusLine.Length - sp - 1)), out code);
+                    if (code < 200 || code >= 400) continue;
+                    bool chunked = false;
+                    long contentLen = -1;
+                    var hb = new StringBuilder();
+                    hb.Append(statusLine).Append("\r\n");
+                    for (int i = 1; i < lines.Length; i++)
+                    {
+                        var l = lines[i];
+                        if (l.Length == 0) continue;
+                        if (l.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) &&
+                            l.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0) { chunked = true; continue; }
+                        if (l.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            long.TryParse(l.Substring(15).Trim(), out contentLen);
+                            continue;
+                        }
+                        if (l.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase)) continue;
+                        hb.Append(l).Append("\r\n");
+                    }
+                    // 3xx redirect to release-assets: rewrite to absolute and let browser follow via proxy
+                    if (code >= 300)
+                    {
+                        string loc = null;
+                        foreach (var l in lines)
+                            if (l.StartsWith("Location:", StringComparison.OrdinalIgnoreCase)) loc = l.Substring(9).Trim();
+                        if (string.IsNullOrEmpty(loc)) continue;
+                        loc = NormalizeMirrorLocation(loc);
+                        if (loc.StartsWith("/", StringComparison.OrdinalIgnoreCase)) loc = "https://" + host + loc;
+                        hb.Append("Location: ").Append(loc).Append("\r\n");
+                        hb.Append("Content-Length: 0\r\nConnection: close\r\n\r\n");
+                        var r = Encoding.ASCII.GetBytes(hb.ToString());
+                        clientSsl.Write(r, 0, r.Length); clientSsl.Flush();
+                        if (_log != null) _log.Write(code + " GET  " + host + path + "  " + sw.ElapsedMilliseconds + "ms  (via " + label + ")");
+                        return true;
+                    }
+                    if (chunked || contentLen < 0) continue;
+                    // verify the candidate actually delivers data before committing response headers to the browser
+                    int bodyStart = end + 4;
+                    int pre = Math.Max(0, all.Length - bodyStart);
+                    var buf = new byte[65536];
+                    long warmupTarget = Math.Min(262144, contentLen);
+                    var preBuf = new MemoryStream();
+                    if (bodyStart < all.Length) preBuf.Write(all, bodyStart, all.Length - bodyStart);
+                    while (preBuf.Length < warmupTarget)
+                    {
+                        int n;
+                        try { n = ssl.Read(buf, 0, (int)Math.Min(buf.Length, warmupTarget - preBuf.Length)); } catch { break; }
+                        if (n <= 0) break;
+                        preBuf.Write(buf, 0, n);
+                    }
+                    if (preBuf.Length < warmupTarget) continue;
+                    byte[] preBytes = preBuf.ToArray();
+                    hb.Append("Content-Length: ").Append(contentLen).Append("\r\nConnection: close\r\n\r\n");
+                    var outHead = Encoding.ASCII.GetBytes(hb.ToString());
+                    clientSsl.Write(outHead, 0, outHead.Length);
+                    clientSsl.Write(preBytes, 0, preBytes.Length);
+                    clientSsl.Flush();
+                    long sent = preBytes.Length;
+                    ssl.ReadTimeout = 15000;
+                    while (sent < contentLen)
+                    {
+                        int n;
+                        try { n = ssl.Read(buf, 0, (int)Math.Min(buf.Length, contentLen - sent)); } catch { break; }
+                        if (n <= 0) break;
+                        clientSsl.Write(buf, 0, n); clientSsl.Flush();
+                        sent += n;
+                    }
+                    if (_log != null) _log.Write("200 GET  " + host + path + "  " + sw.ElapsedMilliseconds + "ms  " + sent + "/" + contentLen + "B  (via " + label + ")");
+                    // headers are already sent: never write a second response onto this tunnel
+                    return true;
+                }
+                }
+                catch { }
+            }
+            return false;
         }
 
         private static bool TryRawFetch(string method, string host, string path, string query, Dictionary<string, string> headers, byte[] body, out byte[] response)
@@ -1988,21 +2158,33 @@ namespace GhProxyClient
             return ms.ToArray();
         }
 
-        // mirrors return "/https://raw.githubusercontent.com/..." as a relative Location;
-        // rewrite it so the browser follows via the proxy's raw route instead of github.com/https://...
+        // mirrors return "/https://..." or "/https:/..." as a relative Location (one slash lost);
+        // rewrite it so the browser follows the absolute URL instead of <host>/https:/...
+        private static string NormalizeMirrorLocation(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return s;
+            foreach (var scheme in new[] { "https", "http" })
+            {
+                int i = s.IndexOf("/" + scheme + ":/", StringComparison.OrdinalIgnoreCase);
+                if (i < 0) continue;
+                string rest = s.Substring(i + 1);
+                if (rest.StartsWith(scheme + ":/", StringComparison.OrdinalIgnoreCase) &&
+                    !rest.StartsWith(scheme + "://", StringComparison.OrdinalIgnoreCase))
+                    rest = scheme + "://" + rest.Substring(scheme.Length + 2);
+                Uri u;
+                if (Uri.TryCreate(rest, UriKind.Absolute, out u)) return u.AbsoluteUri;
+            }
+            return s;
+        }
+
         private static void FixRedirectLocation(HttpResponseMessage resp)
         {
             int code = (int)resp.StatusCode;
             if (code < 300 || code >= 400 || resp.Headers.Location == null) return;
             Uri loc = resp.Headers.Location;
             string s = loc.IsAbsoluteUri ? loc.AbsoluteUri : loc.ToString();
-            string marker = "/https://";
-            int i = s.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
-            if (i < 0) return;
-            string rest = s.Substring(i + marker.Length);
-            Uri u;
-            if (!Uri.TryCreate("https://" + rest, UriKind.Absolute, out u)) return;
-            resp.Headers.Location = new Uri("https://" + u.Host + u.PathAndQuery, UriKind.Absolute);
+            string fixedLoc = NormalizeMirrorLocation(s);
+            if (fixedLoc != s) resp.Headers.Location = new Uri(fixedLoc, UriKind.Absolute);
         }
 
         private static Tuple<string, string> Rewrite(string host, string path, string query, int mirrorIndex = -1)
