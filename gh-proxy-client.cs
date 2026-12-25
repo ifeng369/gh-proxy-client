@@ -78,6 +78,7 @@ namespace GhProxyClient
     {
         public static HashSet<string> HtmlHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public static HashSet<string> AssetHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public static bool ProbeDone;
         // EWMA response-header latency in ms, separate for HTML pages and other requests; lower is faster
         private static readonly Dictionary<string,double> _latency = new Dictionary<string,double>(StringComparer.OrdinalIgnoreCase);
         private static string Key(string host, bool html) { return (html ? "H|" : "R|") + host; }
@@ -616,9 +617,11 @@ namespace GhProxyClient
 
         private static int ReadWithTimeout(SslStream ssl, byte[] buf, int timeout, System.Threading.CancellationToken token)
         {
+            if (token.IsCancellationRequested) return -1;
             var rd = ssl.ReadAsync(buf, 0, buf.Length, token);
-            if (Task.WhenAny(rd, Task.Delay(timeout, token)).GetAwaiter().GetResult() != rd) return -1;
-            return rd.GetAwaiter().GetResult();
+            var wait = Task.WhenAny(rd, Task.Delay(timeout, token)).GetAwaiter().GetResult();
+            if (wait != rd) return -1;
+            try { return rd.GetAwaiter().GetResult(); } catch { return -1; }
         }
 
         // Fetch a mirror response over a chosen Cloudflare IP while keeping SNI/Host = mirrorHost.
@@ -663,6 +666,7 @@ namespace GhProxyClient
                 // reused pooled connection may carry an old timeout
                 c.Ssl.ReadTimeout = MirrorHeaderTimeout;
                 c.Ssl.WriteTimeout = MirrorHeaderTimeout;
+                if (token.IsCancellationRequested) return null;
                 c.Ssl.Write(head, 0, head.Length);
                 if (body != null && body.Length > 0) c.Ssl.Write(body, 0, body.Length);
                 c.Ssl.Flush();
@@ -822,12 +826,12 @@ namespace GhProxyClient
             return rq;
         }
 
-        private static FetchResult ConcurrentFetch(List<Tuple<string,string>> candidates, string method, string host, Dictionary<string,string> headers, byte[] body, bool htmlRank)
+        private static FetchResult ConcurrentFetch(List<Tuple<string,string>> candidates, string method, string host, Dictionary<string,string> headers, byte[] body, bool htmlRank, CancellationToken cancel = default(CancellationToken))
         {
             var fr = new FetchResult();
             if (candidates.Count == 0) return fr;
             // cap total upstream racing connections across all requests this process serves
-            try { MaxUpstreamRace.Wait(); } catch { return fr; }
+            try { MaxUpstreamRace.Wait(cancel); } catch { return fr; }
             var pending = new List<Task<Tuple<HttpResponseMessage,string>>>(candidates.Count);
             var links = new List<Tuple<Task<Tuple<HttpResponseMessage,string>>, CancellationTokenSource>>(candidates.Count);
             var usedIps = new System.Collections.Concurrent.ConcurrentDictionary<string,string>(StringComparer.OrdinalIgnoreCase);
@@ -836,12 +840,15 @@ namespace GhProxyClient
                 string url = c.Item1, hostHeader = c.Item2;
                 var cts = new CancellationTokenSource();
                 var token = cts.Token;
+                using (cancel.Register(() => { try { cts.Cancel(); } catch { } }))
+                {
                 var task = Task.Run(() =>
                 {
                     bool direct = hostHeader == host;
                     var sw = System.Diagnostics.Stopwatch.StartNew();
                     try
                     {
+                        if (token.IsCancellationRequested) return Tuple.Create((HttpResponseMessage)null, hostHeader);
                         HttpResponseMessage rs;
                         string usedIp = "";
                         string bindIp = (!direct && CfIpProvider.IsCandidateHost(hostHeader)) ? CfIpProvider.PickIp(hostHeader) : null;
@@ -849,6 +856,7 @@ namespace GhProxyClient
                         {
                             // try preferred CF IP, then one alternative if it fails, then fall back to normal DNS
                             rs = FetchViaIp(url, hostHeader, bindIp, method, headers, body, token);
+                            if (token.IsCancellationRequested) return Tuple.Create((HttpResponseMessage)null, hostHeader);
                             if (rs != null) { usedIp = bindIp; CfIpProvider.Report(bindIp, sw.Elapsed.TotalMilliseconds, true); }
                             else CfIpProvider.Report(bindIp, MirrorHeaderTimeout, false);
                             if (rs == null)
@@ -857,6 +865,7 @@ namespace GhProxyClient
                                 if (alt != null)
                                 {
                                     rs = FetchViaIp(url, hostHeader, alt, method, headers, body, token);
+                                    if (token.IsCancellationRequested) return Tuple.Create((HttpResponseMessage)null, hostHeader);
                                     if (rs != null) { usedIp = alt; CfIpProvider.Report(alt, sw.Elapsed.TotalMilliseconds, true); }
                                     else CfIpProvider.Report(alt, MirrorHeaderTimeout, false);
                                 }
@@ -870,6 +879,7 @@ namespace GhProxyClient
                                 var send = hd.SendAsync(rq, HttpCompletionOption.ResponseHeadersRead, token);
                                 if (Task.WhenAny(send, Task.Delay(MirrorHeaderTimeout, token)).GetAwaiter().GetResult() != send)
                                 {
+                                    if (token.IsCancellationRequested) { try { rq.Dispose(); } catch { } return Tuple.Create((HttpResponseMessage)null, hostHeader); }
                                     Mirrors.AddError(hostHeader);
                                     Mirrors.Record(hostHeader, MirrorHeaderTimeout, htmlRank);
                                     try { rq.Dispose(); } catch { }
@@ -887,6 +897,7 @@ namespace GhProxyClient
                             var first = Task.WhenAny(send, Task.Delay(MirrorHeaderTimeout, token)).GetAwaiter().GetResult();
                             if (first != send)
                             {
+                                if (token.IsCancellationRequested) { try { rq.Dispose(); } catch { } return Tuple.Create((HttpResponseMessage)null, hostHeader); }
                                 Mirrors.AddError(hostHeader);
                                 Mirrors.Record(hostHeader, MirrorHeaderTimeout, htmlRank);
                                 try { rq.Dispose(); } catch { }
@@ -912,6 +923,11 @@ namespace GhProxyClient
                                 int got = rd.GetAwaiter().GetResult();
                                 if (got <= 0) break;
                                 ms.Write(buf, 0, got);
+                            }
+                            if (token.IsCancellationRequested)
+                            {
+                                try { rs.Dispose(); } catch { }
+                                return Tuple.Create((HttpResponseMessage)null, hostHeader);
                             }
                             if (stalled)
                             {
@@ -958,20 +974,26 @@ namespace GhProxyClient
                     }
                     catch
                     {
-                        Mirrors.AddError(hostHeader);
-                        Mirrors.Record(hostHeader, MirrorHeaderTimeout, htmlRank);
+                        if (!token.IsCancellationRequested)
+                        {
+                            Mirrors.AddError(hostHeader);
+                            Mirrors.Record(hostHeader, MirrorHeaderTimeout, htmlRank);
+                        }
                         return Tuple.Create((HttpResponseMessage)null, hostHeader);
                     }
                 });
                 pending.Add(task);
                 links.Add(Tuple.Create(task, cts));
+                }
             }
             bool fastFail = false;
             try
             {
-            while (pending.Count > 0 && fr.Resp == null)
+            while (pending.Count > 0 && fr.Resp == null && !cancel.IsCancellationRequested)
             {
-                var next = Task.WhenAny(pending.ToArray());
+                var waiter = Task.WhenAny(pending.ToArray());
+                if (cancel.CanBeCanceled && Task.WhenAny(waiter, Task.Delay(200, cancel)).GetAwaiter().GetResult() != waiter) break;
+                var next = waiter;
                 if (fastFail)
                 {
                     // auth/rate-limit: give remaining mirrors a short grace, then return the 4xx instead of waiting for all timeouts
@@ -980,7 +1002,7 @@ namespace GhProxyClient
                 var finished = next.GetAwaiter().GetResult();
                 pending.Remove(finished);
                 Tuple<HttpResponseMessage,string> r;
-                try { r = finished.GetAwaiter().GetResult(); } catch { r = Tuple.Create((HttpResponseMessage)null, ""); }
+                try { r = ((Task<Tuple<HttpResponseMessage,string>>)finished).GetAwaiter().GetResult(); } catch { r = Tuple.Create((HttpResponseMessage)null, ""); }
                 if (r.Item1 != null)
                 {
                     fr.Resp = r.Item1; fr.Mirror = usedIps.ContainsKey(r.Item2) && !string.IsNullOrEmpty(usedIps[r.Item2]) ? r.Item2 + "@" + usedIps[r.Item2] : r.Item2;
@@ -1002,7 +1024,7 @@ namespace GhProxyClient
                     break;
                 }
             }
-            if (fastFail)
+            if (fastFail || cancel.IsCancellationRequested)
                 foreach (var l in links) { try { l.Item2.Cancel(); } catch { } }
             return fr;
             }
@@ -1182,7 +1204,7 @@ namespace GhProxyClient
                             ssl.ReadTimeout = 60000;
                             // close the tunnel cleanly on timeout/reset; never fall through to
                             // Tunnel(), which would write raw bytes into an established TLS stream
-                            try { HandleHttpOverSsl(ssl, host); } catch { }
+                            try { HandleHttpOverSsl(ssl, host, client); } catch { }
                             try { ssl.Close(); } catch { }
                         }
                         catch (Exception ex)
@@ -1230,7 +1252,29 @@ namespace GhProxyClient
             return -1;
         }
 
-        private static void HandleHttpOverSsl(SslStream ssl, string host)
+        private static void startCancelWatch(Socket sock, CancellationTokenSource cts)
+        {
+            if (sock == null) return;
+            var t = new Thread(() =>
+            {
+                try
+                {
+                    while (!cts.IsCancellationRequested)
+                    {
+                        if (sock.Poll(200000, SelectMode.SelectRead) && sock.Available == 0)
+                        {
+                            try { cts.Cancel(); } catch { }
+                            return;
+                        }
+                    }
+                }
+                catch { try { cts.Cancel(); } catch { } }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private static void HandleHttpOverSsl(SslStream ssl, string host, TcpClient client)
         {
             // reuse one CONNECT tunnel for multiple requests (HTTP/1.1 keep-alive)
             byte[] carry = null;
@@ -1248,10 +1292,13 @@ namespace GhProxyClient
                 ms.Write(tmp, 0, n);
                 if (ms.Length > 65536) return;
             }
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             Interlocked.Increment(ref _busy);
+            CancellationTokenSource reqCancel = new CancellationTokenSource();
+            startCancelWatch(client != null ? client.Client : null, reqCancel);
+            CancellationToken ct = reqCancel.Token;
             try
             {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
             byte[] all = ms.ToArray();
             int idx = IndexOf(all, "\r\n\r\n") + 4;
             byte[] headBytes = new byte[idx];
@@ -1368,13 +1415,14 @@ namespace GhProxyClient
             {
                 bool authPath = path == "/notifications/indicator" || path == "/github-copilot/chat";
                 byte[] rawResp = null;
-                bool directOk = TryRawFetchEx(method, host, path, query, headers, body, null, true, out rawResp) &&
+                bool directOk = TryRawFetchEx(method, host, path, query, headers, body, null, true, out rawResp, 0, ct) &&
                     (!authPath || IsMirrorUsableAuthResponse(rawResp, host));
-                if (!directOk && ChainEnabled())
+                if (!directOk && !ct.IsCancellationRequested && ChainEnabled())
                 {
                     rawResp = null;
-                    directOk = TryRawFetchEx(method, host, path, query, headers, body, null, false, out rawResp);
+                    directOk = TryRawFetchEx(method, host, path, query, headers, body, null, false, out rawResp, 0, ct);
                 }
+                if (ct.IsCancellationRequested) { if (_log != null) _log.Write("[cancel] " + host + path + "  " + sw.ElapsedMilliseconds + "ms"); return; }
                 if (directOk && rawResp != null)
                 {
                     // TryRawFetchEx already logs this request; rewrite its Connection header for keep-alive
@@ -1395,17 +1443,26 @@ namespace GhProxyClient
                 if (headers.TryGetValue("Range", out rangeHeader) && !string.IsNullOrEmpty(rangeHeader))
                 {
                     byte[] rangeResp;
-                    if (TryRawFetchEx(method, host, path, query, headers, body, null, !ChainEnabled(), out rangeResp, 3000))
+                    if (TryRawFetchEx(method, host, path, query, headers, body, null, !ChainEnabled(), out rangeResp, 3000, ct))
                     {
                         rangeResp = SetConnection(rangeResp, conn);
                         ssl.Write(rangeResp, 0, rangeResp.Length); ssl.Flush();
                         if (!keepAlive) return;
                         continue;
                     }
+                    if (ct.IsCancellationRequested) { if (_log != null) _log.Write("[cancel] " + host + path + "  " + sw.ElapsedMilliseconds + "ms"); return; }
                 }
-                if (StreamParallelDownload(ssl, host, path, query, headers) ||
-                    StreamLargeDownload(ssl, host, path, query, headers, conn))
+                if (StreamParallelDownload(ssl, host, path, query, headers, ct) ||
+                    StreamLargeDownload(ssl, host, path, query, headers, conn, ct))
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        if (_log != null) _log.Write("[cancel] " + host + path + "  " + sw.ElapsedMilliseconds + "ms");
+                        return;
+                    }
                     return;
+                }
+                if (ct.IsCancellationRequested) { if (_log != null) _log.Write("[cancel] " + host + path + "  " + sw.ElapsedMilliseconds + "ms"); return; }
             }
 
             // HTML pages go through mirrors known to serve them. api.github.com must never race unknown
@@ -1417,13 +1474,14 @@ namespace GhProxyClient
             if (host == "api.github.com")
             {
                 byte[] rawResp;
-                if (TryRawFetchEx(method, host, path, query, headers, body, null, !ChainEnabled(), out rawResp))
+                if (TryRawFetchEx(method, host, path, query, headers, body, null, !ChainEnabled(), out rawResp, 0, ct))
                 {
                     rawResp = SetConnection(rawResp, conn);
                     ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
                     if (!keepAlive) return;
                     continue;
                 }
+                if (ct.IsCancellationRequested) { if (_log != null) _log.Write("[cancel] " + host + path + "  " + sw.ElapsedMilliseconds + "ms"); return; }
             }
             bool knownOnly = htmlPage;
             var allowed = Mirrors.HtmlHosts;
@@ -1455,6 +1513,23 @@ namespace GhProxyClient
                     if (!orderedCandidates.Exists(t => t.Item1 == url)) orderedCandidates.Add(Tuple.Create(url, rrw.Item1));
                 }
             }
+            // git smart-HTTP (info/refs, git-upload-pack, git-receive-pack) needs the upstream request body
+            // forwarded; public mirrors drop POST bodies, so send it straight over the chain/direct fallback
+            bool gitSmart = host == "github.com" && method == "POST" &&
+                (path.EndsWith("/git-upload-pack", StringComparison.OrdinalIgnoreCase) ||
+                 path.EndsWith("/git-receive-pack", StringComparison.OrdinalIgnoreCase));
+            if (gitSmart)
+            {
+                byte[] rawResp;
+                if (TryRawFetchEx(method, host, path, query, headers, body, null, !ChainEnabled(), out rawResp, 3000, ct))
+                {
+                    rawResp = SetConnection(rawResp, conn);
+                    ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
+                    if (!keepAlive) return;
+                    continue;
+                }
+                if (ct.IsCancellationRequested) { if (_log != null) _log.Write("[cancel] " + host + path + "  " + sw.ElapsedMilliseconds + "ms"); return; }
+            }
             try
             {
                 if (orderedCandidates.Count > 0 && orderedCandidates[0].Item2 == host)
@@ -1468,7 +1543,7 @@ namespace GhProxyClient
                 }
                 // race top candidates concurrently: fastest healthy mirror wins
                 int firstBatch = Math.Min(8, orderedCandidates.Count);
-                var fr = ConcurrentFetch(orderedCandidates.GetRange(0, firstBatch), method, host, headers, body, htmlPage);
+                var fr = ConcurrentFetch(orderedCandidates.GetRange(0, firstBatch), method, host, headers, body, htmlPage, ct);
                 HttpResponseMessage resp = fr.Resp;
                 string chosenMirror = fr.Mirror;
                 if (resp == null && fr.FallbackResp != null)
@@ -1484,7 +1559,7 @@ namespace GhProxyClient
                 {
                     // first batch failed: try the remaining mirrors before giving up
                     var fr2 = ConcurrentFetch(orderedCandidates.GetRange(firstBatch, Math.Min(8, orderedCandidates.Count - firstBatch)),
-                        method, host, headers, body, htmlPage);
+                        method, host, headers, body, htmlPage, ct);
                     resp = fr2.Resp; chosenMirror = fr2.Mirror;
                     if (resp == null && fr2.FallbackResp != null)
                     {
@@ -1497,17 +1572,21 @@ namespace GhProxyClient
                 }
                 if (resp == null)
                 {
-                    // last resort: mirrors are all down, go direct/chain instead of showing 502
-                    // (direct/chain = null, so github.com goes straight, not round the dead local chain host)
+                    if (ct.IsCancellationRequested)
+                    {
+                        if (_log != null) _log.Write("[cancel] " + host + path + "  " + sw.ElapsedMilliseconds + "ms");
+                        return;
+                    }
+                    // last resort: mirrors are all down, try direct first then the chain proxy
                     byte[] rawResp;
-                    if (TryRawFetchEx(method, host, path, query, headers, body, null, true, out rawResp, 3000))
+                    if (TryRawFetchEx(method, host, path, query, headers, body, null, true, out rawResp, 3000, ct))
                     {
                         rawResp = SetConnection(rawResp, conn);
                         ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
                         if (!keepAlive) return;
                         continue;
                     }
-                    if (TryRawFetchEx(method, host, path, query, headers, body, null, true, out rawResp, 3000))
+                    if (ChainEnabled() && TryRawFetchEx(method, host, path, query, headers, body, null, false, out rawResp, 3000, ct))
                     {
                         rawResp = SetConnection(rawResp, conn);
                         ssl.Write(rawResp, 0, rawResp.Length); ssl.Flush();
@@ -1638,6 +1717,12 @@ namespace GhProxyClient
             }
             catch (Exception ex)
             {
+                if (ct.IsCancellationRequested)
+                {
+                    // browser went away: do not write 502 or blame mirrors
+                    if (_log != null) _log.Write("[cancel] " + host + path + "  " + sw.ElapsedMilliseconds + "ms");
+                    return;
+                }
                 if (ex is System.IO.IOException || ex is System.Net.Sockets.SocketException ||
                     ex is ObjectDisposedException) return;
                 try
@@ -1650,7 +1735,7 @@ namespace GhProxyClient
                 return;
             }
             }
-            finally { Interlocked.Decrement(ref _busy); }
+            finally { Interlocked.Decrement(ref _busy); try { reqCancel.Cancel(); } catch { } try { reqCancel.Dispose(); } catch { } }
             }
         }
 
@@ -1666,15 +1751,12 @@ namespace GhProxyClient
             int sp = statusLine.IndexOf(' ');
             int code = 0;
             if (sp > 0) int.TryParse(statusLine.Substring(sp + 1, Math.Min(3, statusLine.Length - sp - 1)), out code);
-            if (code < 200 || code >= 300) return false;
-            // a redirect to github.com login means the chain had no session either; treat as unusable
+            if (code < 200 || code >= 600) return false;
+            // GitHub's own answer (including 304/302 login/404) is final: retrying the chain with the
+            // same single-use X-Fetch-Nonce only replays it and adds latency
             foreach (var l in lines)
-            {
-                if (!l.StartsWith("Location:", StringComparison.OrdinalIgnoreCase)) continue;
-                string loc = l.Substring(9).Trim();
-                if (loc.IndexOf("github.com/login", StringComparison.OrdinalIgnoreCase) >= 0) return false;
-            }
-            return true;
+                if (l.StartsWith("x-github-request-id:", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
         }
 
         private static byte[] SetConnection(byte[] rawResp, string conn)
@@ -1747,7 +1829,7 @@ namespace GhProxyClient
             {
                 using (var tcp = ConnectTcp(src.ConnectHost, 443, src.ViaChain))
                 {
-                    if (tcp == null) return null;
+                    if (tcp == null || stop.WaitOne(0)) return null;
                     tcp.ReceiveTimeout = 5000; tcp.SendTimeout = 5000;
                     var ssl = new SslStream(tcp.GetStream(), false, (a, b, ch, e) => true);
                     var auth = ssl.AuthenticateAsClientAsync(src.ConnectHost, null, SslProtocols.Tls12, false);
@@ -1819,7 +1901,7 @@ namespace GhProxyClient
 
         // Ordered parallel chunks onto one browser response, with fast-source probing and single-stream fallback.
         private static bool StreamParallelDownload(SslStream clientSsl, string host, string path, string query,
-            Dictionary<string, string> headers)
+            Dictionary<string, string> headers, CancellationToken cancel = default(CancellationToken))
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var allSources = BuildRangeSources(host, path, query);
@@ -1834,6 +1916,7 @@ namespace GhProxyClient
                 var done = 0; long total = -1;
                 while (done < probes.Count)
                 {
+                    if (cancel.IsCancellationRequested) { stop.Set(); return false; }
                     var first = Task.WhenAny(probes.ToArray());
                     if (Task.WhenAny(first, Task.Delay(5000)).GetAwaiter().GetResult() != first) break;
                     var t = first.GetAwaiter().GetResult();
@@ -1842,10 +1925,11 @@ namespace GhProxyClient
                     {
                         if (total < 0) total = t.Result.Item3;
                         if (total == t.Result.Item3 && fast.Count < 6) fast.Add(t.Result);
-                        else if (total != t.Result.Item3) return false;
+                        else if (total != t.Result.Item3) { stop.Set(); return false; }
                     }
                 }
                 stop.Set();
+                if (cancel.IsCancellationRequested) return false;
                 long probeMs = sw.ElapsedMilliseconds;
                 if (_log != null) _log.Write("RANGEPROBE " + host + path + "  fast=" + fast.Count + "/" + allSources.Count + " total=" + total + "  " + sw.ElapsedMilliseconds + "ms");
                 if (fast.Count < 2 || total < 8L * 1024 * 1024) return false;
@@ -1856,7 +1940,8 @@ namespace GhProxyClient
                 string cd = null;
                 try
                 {
-                    using (var tcp = ConnectTcp(pool[0].ConnectHost, 443, pool[0].ViaChain))
+                    if (cancel.IsCancellationRequested) return false;
+                    using (var tcp = ConnectTcp(pool[0].ConnectHost, 443, pool[0].ViaChain, cancel))
                     {
                         if (tcp != null)
                         {
@@ -1963,12 +2048,13 @@ namespace GhProxyClient
         }
 
         private static bool FetchRange(RangeSource src, string host, long start, int len,
-            Dictionary<string, string> headers, out byte[] data)
+            Dictionary<string, string> headers, out byte[] data, CancellationToken cancel = default(CancellationToken))
         {
             data = null;
             try
             {
-                using (var tcp = ConnectTcp(src.ConnectHost, 443, src.ViaChain))
+                if (cancel.IsCancellationRequested) return false;
+                using (var tcp = ConnectTcp(src.ConnectHost, 443, src.ViaChain, cancel))
                 {
                     if (tcp == null) return false;
                     tcp.ReceiveTimeout = 15000; tcp.SendTimeout = 10000;
@@ -2033,7 +2119,7 @@ namespace GhProxyClient
 
         // Stream a large download from chain/mirror to the browser chunk by chunk (no full-body buffering).
         private static bool StreamLargeDownload(SslStream clientSsl, string host, string path, string query,
-            Dictionary<string, string> headers, string conn)
+            Dictionary<string, string> headers, string conn, CancellationToken cancel = default(CancellationToken))
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             string pq = path + (string.IsNullOrEmpty(query) ? "" : "?" + query);
@@ -2057,19 +2143,22 @@ namespace GhProxyClient
             }
             foreach (var attempt in attempts)
             {
+                if (cancel.IsCancellationRequested) return false;
                 string connectHost = attempt.Item1, reqPath = attempt.Item2;
                 bool viaChain = attempt.Item3;
                 string label = attempt.Item4;
                 try
                 {
-                using (var tcp = ConnectTcp(connectHost, 443, viaChain))
+                using (var tcp = ConnectTcp(connectHost, 443, viaChain, cancel))
                 {
                     if (tcp == null) continue;
                     tcp.ReceiveTimeout = 30000; tcp.SendTimeout = 10000;
                     var ssl = new SslStream(tcp.GetStream(), false, (a, b, ch, e) => true);
                     var auth = ssl.AuthenticateAsClientAsync(connectHost, null, SslProtocols.Tls12, false);
+                    if (cancel.IsCancellationRequested) continue;
                     if (Task.WhenAny(auth, Task.Delay(3000)).GetAwaiter().GetResult() != auth) continue;
                     try { auth.GetAwaiter().GetResult(); } catch { continue; }
+                    if (cancel.IsCancellationRequested) continue;
                     ssl.ReadTimeout = 4000;
                     var sb = new StringBuilder();
                     sb.Append("GET ").Append(reqPath).Append(" HTTP/1.1\r\n");
@@ -2151,13 +2240,22 @@ namespace GhProxyClient
                     long warmupTarget = Math.Min(262144, contentLen);
                     var preBuf = new MemoryStream();
                     if (bodyStart < all.Length) preBuf.Write(all, bodyStart, all.Length - bodyStart);
+                    bool aborted = false;
                     while (preBuf.Length < warmupTarget)
                     {
+                        if (cancel.IsCancellationRequested) { aborted = true; break; }
+                        ssl.ReadTimeout = 500;
                         int n;
-                        try { n = ssl.Read(buf, 0, (int)Math.Min(buf.Length, warmupTarget - preBuf.Length)); } catch { break; }
+                        try { n = ssl.Read(buf, 0, (int)Math.Min(buf.Length, warmupTarget - preBuf.Length)); }
+                        catch
+                        {
+                            if (cancel.IsCancellationRequested) { aborted = true; break; }
+                            try { ssl.ReadTimeout = 15000; n = ssl.Read(buf, 0, (int)Math.Min(buf.Length, warmupTarget - preBuf.Length)); } catch { break; }
+                        }
                         if (n <= 0) break;
                         preBuf.Write(buf, 0, n);
                     }
+                    if (aborted) return false;
                     if (preBuf.Length < warmupTarget) continue;
                     byte[] preBytes = preBuf.ToArray();
                     hb.Append("Content-Length: ").Append(contentLen).Append("\r\nConnection: close\r\n\r\n");
@@ -2166,18 +2264,28 @@ namespace GhProxyClient
                     clientSsl.Write(preBytes, 0, preBytes.Length);
                     clientSsl.Flush();
                     long sent = preBytes.Length;
-                    ssl.ReadTimeout = 15000;
                     while (sent < contentLen)
                     {
+                        if (cancel.IsCancellationRequested) { aborted = true; break; }
+                        ssl.ReadTimeout = 400;
                         int n;
-                        try { n = ssl.Read(buf, 0, (int)Math.Min(buf.Length, contentLen - sent)); } catch { break; }
+                        try { n = ssl.Read(buf, 0, (int)Math.Min(buf.Length, contentLen - sent)); }
+                        catch
+                        {
+                            if (cancel.IsCancellationRequested) { aborted = true; break; }
+                            try { ssl.ReadTimeout = 15000; n = ssl.Read(buf, 0, (int)Math.Min(buf.Length, contentLen - sent)); } catch { break; }
+                        }
                         if (n <= 0) break;
                         clientSsl.Write(buf, 0, n); clientSsl.Flush();
                         sent += n;
                     }
                     // a slow mirror can stall mid-body; if nothing more arrives the connection is closed
                     // (headers already sent) rather than retrying another mirror, which was losing bytes before
-                    if (sent < contentLen)
+                    if (aborted)
+                    {
+                        if (_log != null) _log.Write("[cancel] " + host + path + "  " + sw.ElapsedMilliseconds + "ms  " + sent + "/" + contentLen + "B  (via " + label + ")");
+                    }
+                    else if (sent < contentLen)
                     {
                         if (_log != null) _log.Write("200 GET  " + host + path + "  " + sw.ElapsedMilliseconds + "ms  " + sent + "/" + contentLen + "B (stalled)  (via " + label + ")");
                     }
@@ -2197,22 +2305,27 @@ namespace GhProxyClient
         }
 
         // If bindIp is set, connect to that IP while keeping SNI/Host = host (only for CF mirrors).
-        private static bool TryRawFetchEx(string method, string host, string path, string query, Dictionary<string, string> headers, byte[] body, string bindIp, bool preferDirect, out byte[] response, int handshakeMs = 0)
+        private static bool TryRawFetchEx(string method, string host, string path, string query, Dictionary<string, string> headers, byte[] body, string bindIp, bool preferDirect, out byte[] response, int handshakeMs = 0, CancellationToken cancel = default(CancellationToken))
         {
             response = null;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                using (var tcp = bindIp != null ? ConnectIp(bindIp, 443) : ConnectTcp(host, 443, !preferDirect && ChainEnabled()))
+                if (cancel.IsCancellationRequested) return false;
+                using (var tcp = bindIp != null ? ConnectIp(bindIp, 443) : ConnectTcp(host, 443, !preferDirect && ChainEnabled(), cancel))
                 {
-                    if (tcp == null) return false;
+                    if (tcp == null || cancel.IsCancellationRequested) return false;
                     tcp.ReceiveTimeout = BodyTimeout; tcp.SendTimeout = BodyTimeout;
                     var ns = tcp.GetStream();
                     var ssl = new SslStream(ns, false, (a, b, ch, e) => true);
                     var auth = ssl.AuthenticateAsClientAsync(host, null, SslProtocols.Tls12, false);
                     int hs = handshakeMs > 0 ? handshakeMs : HandshakeTimeout;
-                    if (Task.WhenAny(auth, Task.Delay(hs)).GetAwaiter().GetResult() != auth) return false;
+                    var authDone = cancel.CanBeCanceled
+                        ? Task.WhenAny(auth, Task.Delay(hs, cancel)).GetAwaiter().GetResult()
+                        : Task.WhenAny(auth, Task.Delay(hs)).GetAwaiter().GetResult();
+                    if (authDone != auth) return false;
                     try { auth.GetAwaiter().GetResult(); } catch { return false; }
+                    if (cancel.IsCancellationRequested) return false;
                     string pq = path + (string.IsNullOrEmpty(query) ? "" : "?" + query);
                     var sb = new StringBuilder();
                     sb.Append(method).Append(' ').Append(pq).Append(" HTTP/1.1\r\n");
@@ -2570,13 +2683,20 @@ namespace GhProxyClient
             }
         }
 
-        private static TcpClient ConnectTcp(string host, int port, bool useChain)
+        private static TcpClient ConnectTcp(string host, int port, bool useChain, CancellationToken cancel = default(CancellationToken))
         {
             var tcp = new TcpClient();
             var chain = useChain ? ChainWebProxy() : null;
             if (chain == null)
             {
-                tcp.Connect(host, port);
+                if (cancel.IsCancellationRequested) return null;
+                var conn = tcp.ConnectAsync(host, port);
+                if (Task.WhenAny(conn, Task.Delay(HandshakeTimeout)).GetAwaiter().GetResult() != conn)
+                {
+                    try { tcp.Close(); } catch { }
+                    return null;
+                }
+                try { conn.GetAwaiter().GetResult(); } catch { try { tcp.Close(); } catch { } return null; }
                 return tcp;
             }
             try
@@ -3178,6 +3298,7 @@ namespace GhProxyClient
             });
             Mirrors.HtmlHosts = new HashSet<string>(hosts, StringComparer.OrdinalIgnoreCase);
             Mirrors.AssetHosts = new HashSet<string>(assets, StringComparer.OrdinalIgnoreCase);
+            Mirrors.ProbeDone = true;
             if (ProxyEngine.Log != null) ProxyEngine.Log.Write("探测完成 HTML " + Mirrors.HtmlHosts.Count + " 个: " + string.Join(", ", Mirrors.HtmlHosts) + " | 静态资源 " + Mirrors.AssetHosts.Count + " 个: " + string.Join(", ", Mirrors.AssetHosts));
         }
 
@@ -3323,6 +3444,18 @@ namespace GhProxyClient
                 else if (e.ColumnIndex == 3)
                 {
                     double ms = e.Value is double ? (double)e.Value : 0;
+                    if (Mirrors.ProbeDone && e.RowIndex >= 0 && e.RowIndex < grid.Rows.Count)
+                    {
+                        Uri mu;
+                        string u = (grid.Rows[e.RowIndex].Cells[1].Value ?? "").ToString();
+                        string h = Uri.TryCreate(u, UriKind.Absolute, out mu) ? mu.Host : "";
+                        if (!string.IsNullOrEmpty(h) && !Mirrors.HtmlHosts.Contains(h) && !Mirrors.AssetHosts.Contains(h))
+                        {
+                            e.Value = "已失效";
+                            e.CellStyle.ForeColor = Color.Red;
+                            return;
+                        }
+                    }
                     e.Value = ms > 0 ? Math.Round(ms).ToString("0") + " ms" : "-";
                     e.CellStyle.ForeColor = ms > 0 ? (ms < 1000 ? Color.Green : ms < 3000 ? Color.DarkOrange : Color.Red) : Color.Gray;
                 }
